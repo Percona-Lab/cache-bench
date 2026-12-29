@@ -1,0 +1,162 @@
+# Design
+
+Proposal, December 2026. See [what can go wrong](challenges.md) for the reasons behind the scenarios.
+
+## Principles
+
+1. **Judge from outside.** Counters of the products are recorded, but the verdict comes from what clients receive and what reaches
+   the database. The same test then works for every product.
+2. **Compare with the ideal.** "500 queries reached the database" means little. "1 was needed" makes it a result.
+3. **Send load as users do.** Requests arrive on schedule, whether or not earlier ones were answered (open loop), and latency counts
+   from the scheduled time. A test that waits for each answer slows down with the server and hides the problem.
+4. **Best settings for each product**, published with the result, plus the defaults, because many people run those.
+5. **No overall score.** A result is a list of answers, one per question.
+
+## Parts
+
+```
+ driver ----> cache under test ----> tap ----> MySQL / MariaDB
+ (clients)    (or none)                 \----> built-in simulated database
+    \____________ one process, one clock ____/
+```
+
+One Rust program, `cache-bench`, holds both the driver and the tap, so events on the two sides of the cache can be compared
+on the same clock.
+
+**Tap.** Sits between the cache and the database and sees every query that gets through. It counts and times them, and can
+add delay, limit concurrency, return errors, cut a connection in the middle of a result, or stop answering.
+
+**Simulated database.** Speaks the MySQL protocol and answers from a formula: chosen size, chosen run time, chosen capacity. This
+makes herds and overload repeatable on a laptop and in CI. Real servers are used for correctness and for
+final performance numbers.
+
+**Results that describe themselves.** Each answer carries its key, the version of the data, the user and session settings it was made for, and a checksum.
+The simulated database adds the number of the execution and its start time. The driver can then tell for every answer:
+
+| Question | How |
+|---|---|
+| Hit or miss? | Same execution number as an earlier answer |
+| How old? | Time since the next version was committed |
+| Correct and complete? | Checksum, key and settings match the request |
+| Meant for this user? | User in the answer |
+
+With a real server, data versions are ordinary columns raised by a writer in the driver; executions are counted by the tap.
+
+**Drivers for each product**: start, configure, flush, stop, read counters. First round: no cache, ProxySQL, MaxScale, FunCache, and
+reference implementations inside the driver (Valkey as cache-aside: naive, one client per key, leases, XFetch). The references show
+what each technique achieves, and check the benchmark itself: the naive one must fail the herd test. ReadySet comes next; it
+follows the replication stream, so it needs a real server.
+
+## Measures
+
+- **Extra executions**: executions at the database divided by the fewest possible with this TTL.
+- **Peak concurrency** at the database for one key, and in total.
+- **Latency** p50, p99, p99.9 and maximum, per second as well as in total, by kind of query.
+- **Damage**: database time spent on recomputing results that were pushed out, compared with the same run without the disturbance.
+- **Time to recover**: from the end of the disturbance until latency and database load are back to normal; "never" is a possible value.
+- **Age** of answers: distribution, the maximum, and how many exceeded the promised limit.
+- **Memory** of the process, compared with the configured limit.
+- **CPU** per query of the cache and of the driver itself.
+
+## Scenarios
+
+*Check* gives pass or fail. *Measure* gives a curve or numbers.
+
+### H: many clients miss at once
+| | Scenario | Kind |
+|---|---|---|
+| H1 | One hot result expires; 10 to 5,000 clients; query takes 1 ms to 5 s | measure |
+| H2 | Empty cache, all clients start together | measure |
+| H3 | 10,000 results stored together expire together | measure |
+| H4 | The client that runs the query disconnects, is killed, or reads slowly while others wait | check |
+| H5 | The query fails: is it repeated by every waiter, and is the error stored? | check |
+| H6 | The awaited result turns out not to be cacheable | measure |
+| H7 | H1 through several proxies | measure |
+| H8 | Refresh takes longer than its interval; refreshing after interest has ended | measure |
+
+### M: memory
+| | Scenario | Kind |
+|---|---|---|
+| M1 | Steady popular load, then **one** result of 1% to 200% of the cache size | measure |
+| M2 | The same with a stream of large results, once each and repeated | measure |
+| M3 | A scan of results used once, during steady load | measure |
+| M4 | Data larger than the cache; compared with simulated LRU and the best possible choice | measure |
+| M5 | Cheap and expensive results compete; size and cost independent of each other | measure |
+| M6 | Cache filled with long-lived useless results, then the real load | measure |
+| M7 | Memory in use against the limit, with 100 slow readers of a large result | check |
+| M8 | Popular set moves over time | measure |
+
+### C: correct data
+| | Scenario | Kind |
+|---|---|---|
+| C1 | Age never above the promised limit, under load, refresh and restart | check |
+| C2 | Read your own writes; never go back in time; one and several proxies | check, where promised |
+| C3 | Slow read overlapping a write and an invalidation | check |
+| C4 | Sessions with different time zone, `sql_mode`, character set, database, temporary tables | check |
+| C5 | Users with different rights, views by user, revoked rights, account dropped | check |
+| C6 | Result cut off by a kill or broken connection is never served | check |
+| C7 | Text and prepared statements, warnings, several results, inside transactions | check |
+| C8 | Random mix of all of these with random faults, for hours | check |
+
+### F: failure and recovery
+| | Scenario | Kind |
+|---|---|---|
+| F1 | Cache restarts under load, database sized for 5-50% of the load, clients retry or not | measure |
+| F2 | Database slow for 10 s | measure |
+| F3 | Shared tier down, slow, or frozen | measure |
+| F4 | One of several proxies killed or paused while it refreshes | check |
+| F5 | Clocks of the proxies differ | check |
+| F6 | Load rises step by step past the capacity and comes back down | measure |
+
+### P: cost of the cache
+| | Scenario | Kind |
+|---|---|---|
+| P1 | Hits: throughput and latency by result size, 1 row to 16 MB | measure |
+| P2 | One hot result, 1 to all cores | measure |
+| P3 | Added time when nothing is cached | measure |
+| P4 | Mix of reads and writes, 0-50% writes | measure |
+
+### A: hostile or unlucky queries
+| | Scenario | Kind |
+|---|---|---|
+| A1 | Random values, only some of them repeated | measure |
+| A2 | Endless new query patterns: memory and speed | measure |
+| A3 | Queries for things that do not exist | measure |
+
+## Default load
+
+Popularity follows a Zipf distribution and shifts over time. Result sizes are log-normal, from 100 bytes to several MB, not one
+fixed size. Query times are chosen independently of size. Clients have a timeout, and retries can be turned on. Everything
+is set in one TOML file per scenario and uses a fixed random seed.
+
+## Example: M1
+
+1. 2,000 popular results fill 70% of a 256 MB cache. Load is steady at 60% of what the setup can do; nearly all are hits.
+2. At 60 s, one client asks for one 200 MB result.
+3. For the next 60 s, watch how many popular results are fetched again, the time the database spends on that, the p99 of the
+   other clients and the memory of the process.
+4. Repeat with 1% to 200% of the cache size, for a result asked for once and for one asked for every second.
+
+A good cache shows no visible change for the first and serves the second from memory if that saves more than it costs.
+
+## Output
+
+Each run writes one JSON file with every setting, versions, the hardware and per-second data. `cache-bench report` turns a directory of runs into
+a static HTML page. Runs are repeated at least three times, and differences within the noise are reported as such.
+
+- **CI**: the checks and short herd tests against the simulated database, a few minutes.
+- **Full run**: dedicated machines, with driver, cache and database apart from each other.
+
+## Order of work
+
+1. Tap, simulated database, driver, no cache and naive cache-aside. H1, H4, H6, M1, C1, C6: enough to show that the
+   method works.
+2. ProxySQL, MaxScale and FunCache; the rest of H and M; the first report.
+3. Real servers, C and F.
+4. ReadySet, P on dedicated hardware, PostgreSQL.
+
+## Open questions
+
+- Is Valkey as application-side cache a full participant, or only the reference?
+- Should defects we find be reported upstream before a report is published? We suggest yes, always for wrong data or data of other users.
+- Which production traces of SQL queries could be used? The public Twitter traces have keys and sizes but no SQL.
