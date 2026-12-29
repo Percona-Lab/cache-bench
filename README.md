@@ -8,7 +8,7 @@ result expires while a thousand clients want it, one huge result pushes out ever
 full load, or a client gets data that is too old or not its own.
 
 > **Status: first version.** Scenarios run against a simulated database on one machine. Results for
-> products are not published yet: we first report the problems we find to the projects.
+> products are not published yet: so far there are only single runs.
 > Comments are welcome as issues.
 >
 > **AI disclosure.** Research, design and code were done with an AI assistant (Claude) and have only been spot-checked by
