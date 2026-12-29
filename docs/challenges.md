@@ -89,7 +89,14 @@ bottleneck ([MySQL blog][qc]). So we also measure what a cache costs when it doe
 result read by all cores, large results, and a mix with many writes. In-memory caches are often not read-mostly: over 35% of
 Twitter's 153 clusters had more than 30% writes ([Twitter][tw]).
 
-## 6. Hostile or unlucky queries (A)
+## 6. Local, shared, or both (D)
+
+A cache next to each application server is fast but holds a copy of everything on every server, starts empty on each new server, and
+the servers may disagree. A shared cache holds each result once and survives restarts of the application, but every hit costs a network trip,
+and a hot or large result can saturate one node. Combining them raises new questions: how small can the local
+part be, how old can a result get when it has passed through two caches, and what happens when the shared part fails.
+
+## 7. Hostile or unlucky queries (A)
 
 - Random values in every query (`WHERE id = <random>`, `LIMIT <random>`) fill the cache with useless results.
 - Query text made by a tool, with ever-changing `IN` lists, aliases or comments, creates endless patterns and keys. For
