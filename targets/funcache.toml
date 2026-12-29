@@ -1,0 +1,19 @@
+# FunCache without FoundationDB: one proxy with its own memory.
+name = "funcache"
+command = ["funcache", "serve", "-c", "{dir}/funcache.toml"]
+prefix = "/* sqlcache: ttl={ttl_ms}ms */ "
+notes = "default settings, except for the cache size"
+
+[files]
+"funcache.toml" = """
+listen = "127.0.0.1:{listen_port}"
+[backend]
+address = "127.0.0.1:{backend_port}"
+tls = "disabled"
+[tls]
+mode = "off"
+[cache]
+local_size = "{cache_mb}MB"
+[admin]
+listen = "127.0.0.1:0"
+"""

@@ -1,6 +1,7 @@
 # Design
 
-Proposal, December 2026. See [what can go wrong](challenges.md) for the reasons behind the scenarios.
+Proposal, December 2026. Step 1 of the [order of work](#order-of-work) is done; the reference caches are small proxies for now, so that they are
+tested in the same way as products. See [what can go wrong](challenges.md) for the reasons behind the scenarios.
 
 ## Principles
 
@@ -69,17 +70,24 @@ Where the cache runs matters as much as which one it is. Every layout has the sa
 | L2 | Remote proxy | - | one or more proxies with the cache in their memory |
 | L3 | Shared store alone | proxy or library that keeps nothing itself | distributed cache |
 | L4 | Small local + shared store | proxy or library with a small cache | distributed cache |
+| L5 | Central proxies + shared store | - | several proxies with a cache in their memory, and a distributed cache behind them |
 
 The main question is **L4 against L3**: what does a small cache next to each application add to a shared one, and what does it cost?
+L5 is the central alternative to L4, for example FunCache on two or three servers of its own instead of next to every application: fewer
+copies and nothing to install on application servers, but every hit costs a network trip.
 L2 and L3 are both "remote", but differ: L2 costs one network trip and keeps results in one proxy's memory, L3 spreads them over
 several servers that can fail one at a time.
 
-| Entry | L1 | L2 | L3 | L4 |
-|---|---|---|---|---|
-| FunCache | yes | yes | with FoundationDB and no local cache (setting to be tested or added) | with FoundationDB |
-| MaxScale | in memory | in memory | with Redis or Valkey as storage | no local cache in front of Redis found in its documentation |
-| ProxySQL, ReadySet | yes | yes | no built-in option found in their documentation | - |
-| Reference (application + Valkey) | in-process cache | - | Valkey | Valkey plus in-process cache, kept current by [client-side caching][csc] |
+| Entry | L1 | L2 | L3 | L4 | L5 |
+|---|---|---|---|---|---|
+| FunCache | yes | yes | with FoundationDB and no local cache (setting to be tested or added) | with FoundationDB | with FoundationDB |
+| MaxScale | in memory | in memory | with Redis as storage; Valkey is not named in its documentation but uses the same protocol, to be tested | no local cache in front of Redis found in its documentation | - |
+| ProxySQL, ReadySet | yes | yes | no built-in option found in their documentation | - | - |
+| Reference (application + Valkey) | in-process cache | - | Valkey | Valkey plus in-process cache, kept current by [client-side caching][csc] | - |
+
+Valkey does not cache queries by itself: it stores values under keys and knows no SQL. It takes part as the store that something else uses:
+the application ("cache-aside": look up the key, on a miss ask MySQL and store the result; here the driver plays that role), or
+MaxScale through its Redis storage. FoundationDB has the same place behind FunCache.
 
 What we expect, to be confirmed or refuted:
 
@@ -168,7 +176,7 @@ reported with that uncertainty. Checks that need exact times also run on one mac
 | F6 | Load rises step by step past the capacity and comes back down | measure |
 
 ### D: distributed cache
-All compare L4 with L3, and with L1 and L2 where useful.
+All compare L4 with L3, and with the other layouts where useful.
 
 | | Scenario | Kind |
 |---|---|---|
@@ -228,7 +236,7 @@ a static HTML page. Runs are repeated at least three times, and differences with
    method works.
 2. ProxySQL, MaxScale, FunCache and ReadySet (shallow); the rest of H and M; the first report.
 3. Real servers, ReadySet (deep), C and F.
-4. Agents on several servers, then D: FunCache and the Valkey reference first, MaxScale with Redis or Valkey for L3.
+4. Agents on several servers, then D: FunCache and the Valkey reference first, MaxScale with Redis, and with Valkey if that works, for L3.
 5. P on dedicated hardware.
 6. PostgreSQL.
 
