@@ -1,0 +1,63 @@
+# MaxScale with the cache filter and local storage.
+# https://mariadb.com/docs/maxscale/reference/maxscale-filters/maxscale-cache-filter
+name = "maxscale"
+command = ["maxscale", "-d", "-f", "{dir}/maxscale.cnf", "--logdir={dir}", "--datadir={dir}", "--cachedir={dir}", "--piddir={dir}", "--persistdir={dir}", "-U", "root", "-l", "stdout"]
+prefix = "/* cache-bench */ "
+notes = "One cache for all threads, separate results per user, soft TTL of 80% (none of them is the default)"
+
+[files]
+"users.json" = """
+{"user": [
+  {"user": "bench", "host": "%", "password": "*61A7BFA719D1CB40DA1D05DBA4EF433C970BBBE6", "global_db_priv": true},
+  {"user": "bench2", "host": "%", "password": "*61A7BFA719D1CB40DA1D05DBA4EF433C970BBBE6", "global_db_priv": true}],
+ "db": [{"user": "bench", "host": "%", "db": "bench"}, {"user": "bench2", "host": "%", "db": "bench"}]}
+"""
+"rules.json" = """
+{"store": [{"attribute": "query", "op": "like", "value": "cache-bench"}]}
+"""
+"maxscale.cnf" = """
+[maxscale]
+threads=8
+admin_enabled=false
+
+[db]
+type=server
+address=127.0.0.1
+port={backend_port}
+
+[monitor]
+type=monitor
+module=mariadbmon
+servers=db
+user=bench
+password=bench
+monitor_interval=10s
+
+[cache]
+type=filter
+module=cache
+hard_ttl={ttl_ms}ms
+soft_ttl={soft_ttl_ms}ms
+max_size={cache_mb}Mi
+cached_data=shared
+users=isolated
+selects=assume_cacheable
+rules={dir}/rules.json
+
+[service]
+type=service
+router=readconnroute
+router_options=running
+servers=db
+user=bench
+password=bench
+filters=cache
+user_accounts_file={dir}/users.json
+user_accounts_file_usage=file_only_always
+
+[listener]
+type=listener
+service=service
+address=127.0.0.1
+port={listen_port}
+"""

@@ -83,6 +83,8 @@ impl Lru {
         }
     }
     fn put(&mut self, k: Key, wire: Vec<Bytes>, created: u64, max: u64) {
+        // One copy of exactly the right size: the parts belong to larger read buffers, which would stay in memory.
+        let wire = vec![Bytes::from(wire.concat().into_boxed_slice())];
         self.remove(&k);
         let size = wire.iter().map(|b| b.len() as u64).sum::<u64>() + k.1.len() as u64 + 200;
         while self.size + size > max {

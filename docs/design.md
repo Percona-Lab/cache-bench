@@ -139,7 +139,9 @@ reported with that uncertainty. Checks that need exact times also run on one mac
 | H5 | The query fails: is it repeated by every waiter, and is the error stored? | check |
 | H6 | The awaited result turns out not to be cacheable | measure |
 | H7 | H1 through several proxies | measure |
-| H8 | Refresh takes longer than its interval; refreshing after interest has ended | measure |
+| H8 | Clients lose interest: what is refreshed for nobody? | measure |
+| H9 | The query takes longer than its result may live | measure |
+| H10 | The database answers with errors for a while | check and measure |
 
 ### M: memory
 | | Scenario | Kind |
@@ -152,6 +154,7 @@ reported with that uncertainty. Checks that need exact times also run on one mac
 | M6 | Cache filled with long-lived useless results, then the real load | measure |
 | M7 | Memory in use against the limit, with 100 slow readers of a large result | check |
 | M8 | Popular set moves over time | measure |
+| M9 | Many small results: memory really used, compared with the configured size | measure |
 
 ### C: correct data
 | | Scenario | Kind |

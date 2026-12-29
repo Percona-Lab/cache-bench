@@ -27,8 +27,9 @@ pub struct Query {
 impl Query {
     pub fn sql(&self, prefix: &str) -> String {
         let Query { id, cost_ms, bytes, warn } = self;
+        let select = if prefix.contains("SELECT ") { "" } else { "SELECT " };
         format!(
-            "{prefix}SELECT * FROM obj WHERE id={id} AND cost_ms={cost_ms} AND bytes={bytes} AND warn={}",
+            "{prefix}{select}* FROM obj WHERE id={id} AND cost_ms={cost_ms} AND bytes={bytes} AND warn={}",
             *warn as u8
         )
     }
@@ -55,6 +56,10 @@ pub struct Answer {
     pub sent: u64,
     pub end: u64,
     pub outcome: Outcome,
+    /// False if the client tried again after this failure.
+    pub last: bool,
+    /// False for repeated attempts.
+    pub first: bool,
     /// Execution that made the result, 0 if unknown.
     pub exec: u64,
     pub exec_started: u64,
@@ -110,6 +115,8 @@ impl Pool {
             sent: now_us(),
             end: 0,
             outcome: Outcome::Closed,
+            last: true,
+            first: true,
             exec: 0,
             exec_started: 0,
             exec_done: 0,
@@ -184,6 +191,8 @@ pub struct Load {
     pub from: u64,
     pub to: u64,
     pub seed: u64,
+    /// How often a client tries again after a failure.
+    pub retries: u64,
 }
 
 impl Load {
@@ -216,8 +225,16 @@ impl Load {
                 }
                 let (pool, tx) = (pool.clone(), tx.clone());
                 rt.spawn(async move {
-                    let a = pool.run(self.stream, q, at, Reader::Normal).await;
-                    let _ = tx.send(a);
+                    for n in 0..=self.retries {
+                        let mut a = pool.run(self.stream, q, at, Reader::Normal).await;
+                        a.last = a.ok() || n == self.retries;
+                        a.first = n == 0;
+                        let last = a.last;
+                        let _ = tx.send(a);
+                        if last {
+                            break;
+                        }
+                    }
                 });
             }
         });

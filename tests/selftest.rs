@@ -89,3 +89,57 @@ fn broken_results() {
         only_last_fails(&run("C6", "direct,naive,wait,bad-truncated", &[how]));
     }
 }
+
+#[test]
+fn slower_than_its_time_to_live() {
+    let r = run("H9", "naive,wait", &["secs=4", "rate=200", "cost_ms=400", "ttl_ms=100"]);
+    assert!(m(&r[0], "peak_same_query_at_db") > 40.0);
+    assert_eq!(m(&r[1], "peak_same_query_at_db"), 1.0);
+    assert!(m(&r[1], "extra_factor") < 1.5);
+}
+
+#[test]
+fn database_errors() {
+    let r = run("H10", "direct,wait", &["secs=2", "fail_s=1"]);
+    for r in &r {
+        assert_eq!(r["pass"], true);
+        assert!(m(r, "failed") > 500.0);
+        assert_eq!(m(r, "errors_after_repair_ms"), 0.0);
+    }
+    assert!(m(&r[0], "served_while_failing_pct") < m(&r[1], "served_while_failing_pct"));
+}
+
+#[test]
+fn results_used_once() {
+    let r = run("M3", "naive", &["cache_mb=16", "secs=3", "rate=500", "median_bytes=4000"]);
+    assert_eq!(m(&r[0], "popular_executions_before"), 0.0);
+    assert!(m(&r[0], "popular_fetched_again_pct") > 10.0);
+}
+
+#[test]
+fn memory() {
+    let r = run("M9", "wait", &["cache_mb=32"]);
+    let x = m(&r[0], "rss_per_cache_mb");
+    assert!((0.8..2.0).contains(&x), "{x}");
+    let kept = m(&r[0], "still_cached") / m(&r[0], "results");
+    assert!((0.1..0.6).contains(&kept), "{kept}");
+}
+
+#[test]
+fn restart_under_load() {
+    let r = run("F1", "naive,wait", &["secs=6", "rate=600", "keys=300", "db_workers=8"]);
+    for r in &r {
+        assert_eq!(m(r, "given_up_before_pct"), 0.0);
+    }
+    assert_eq!(m(&r[1], "recovered"), 1.0);
+    assert!(m(&r[0], "executions_after") > 1.5 * m(&r[1], "executions_after"));
+}
+
+#[test]
+fn speed() {
+    let r = run("P1", "naive", &["secs=1"]);
+    assert_eq!(m(&r[0], "from_cache_pct"), 100.0);
+    assert!(m(&r[0], "cache_cpu_us_per_request") > 1.0);
+    let r = run("P1", "naive", &["secs=1", "cached=0"]);
+    assert_eq!(m(&r[0], "from_cache_pct"), 0.0);
+}

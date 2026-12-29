@@ -46,6 +46,7 @@ impl Tap {
         let (mut br, mut bw) = b.split();
         let (mut from_c, mut from_b) = (BytesMut::new(), BytesMut::new());
         let mut greeted = false;
+        let mut prepared: Vec<(Vec<u8>, Vec<u8>)> = vec![]; // text and parameter types
         let mut current = None; // position in the log
         let mut left = None; // bytes until the cut
         let mut skip = 0; // rest of a packet whose start was already forwarded
@@ -85,11 +86,19 @@ impl Tap {
                         }
                         if from_c.len() < 5 { break; }
                         let n = 4 + len3(&from_c);
-                        if from_c[3] == 0 && from_c[4] == wire::COM_QUERY {
+                        if from_c[3] == 0 && matches!(from_c[4], wire::COM_QUERY | wire::COM_PREPARE | wire::COM_EXECUTE) {
                             if from_c.len() < n.min(64 << 10) { break; }
                             let q = &from_c[5..n.min(from_c.len())];
                             current = None;
-                            if let Some(id) = wire::number(q, b" id=") {
+                            let sql = match from_c[4] {
+                                // Servers number the statements of a connection from 1.
+                                wire::COM_PREPARE => { prepared.push((q.to_vec(), vec![])); None }
+                                wire::COM_EXECUTE => q.get(..4)
+                                    .and_then(|b| prepared.get_mut(wire::u32_at(b).wrapping_sub(1) as usize))
+                                    .and_then(|s| wire::fill_in(&s.0, &from_c[4..n.min(from_c.len())], &mut s.1)),
+                                _ => Some(q.to_vec()),
+                            };
+                            if let Some(id) = sql.and_then(|q| wire::number(&q, b" id=")) {
                                 let mut l = self.log.lock();
                                 current = Some(l.len());
                                 l.push(Seen { at: now_us(), last_byte: 0 });

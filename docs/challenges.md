@@ -105,6 +105,8 @@ part be, how old can a result get when it has passed through two caches, and wha
 
 ## What exists already
 
+Tests of other caches, and what we took over from them, are on [a page of their own](existing-tests.md).
+
 [CacheBench][cl] (CacheLib) and [libCacheSim][lcs] test cache libraries and eviction algorithms with keys and values, not SQL.
 sysbench and BenchBase produce SQL load but do not know whether an answer was cached, old or wrong. On GitHub we found several small
 demonstrations of the thundering herd, mostly with Redis, and none for caching SQL proxies.

@@ -1,0 +1,40 @@
+# ProxySQL with one query rule per statement type. https://proxysql.com/documentation/query-cache/
+name = "proxysql"
+command = ["proxysql", "--initial", "-f", "-D", "{dir}", "-c", "{dir}/proxysql.cnf"]
+prefix = "/* cache-bench */ "
+notes = "Soft TTL at 80% (off by default); monitoring off, because the database is simulated"
+
+[files]
+"proxysql.cnf" = """
+datadir="{dir}"
+admin_variables=
+{
+    admin_credentials="admin:admin"
+    mysql_ifaces="127.0.0.1:{listen2_port}"
+    restapi_enabled=false
+}
+mysql_variables=
+{
+    threads=8
+    max_connections=20000
+    interfaces="127.0.0.1:{listen_port}"
+    monitor_enabled=false
+    query_cache_size_MB={cache_mb}
+    query_cache_soft_ttl_pct=80
+    query_cache_stores_empty_result=true
+    poll_timeout=2000
+    connect_timeout_server=3000
+    ping_interval_server_msec=0
+}
+pgsql_variables=
+{
+    interfaces="127.0.0.1:{listen3_port}"
+    monitor_enabled=false
+}
+mysql_servers = ( { address="127.0.0.1", port={backend_port}, hostgroup=0, max_connections=10000 } )
+mysql_users = (
+    { username="bench", password="bench", default_hostgroup=0, max_connections=20000 },
+    { username="bench2", password="bench", default_hostgroup=0, max_connections=20000 }
+)
+mysql_query_rules = ( { rule_id=1, active=1, match_pattern="^/\\\\* cache-bench \\\\*/", cache_ttl={ttl_ms}, apply=1 } )
+"""

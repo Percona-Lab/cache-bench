@@ -23,12 +23,18 @@ pub const COM_QUERY: u8 = 3;
 pub const COM_PING: u8 = 14;
 pub const COM_CHANGE_USER: u8 = 17;
 pub const COM_RESET: u8 = 31;
+pub const COM_PREPARE: u8 = 22;
+pub const COM_EXECUTE: u8 = 23;
+pub const COM_CLOSE: u8 = 25;
 
 pub struct Conn {
     pub s: TcpStream,
     buf: BytesMut,
 }
 
+pub fn u32_at(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().unwrap())
+}
 pub fn len3(b: &[u8]) -> usize {
     b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16
 }
@@ -311,9 +317,64 @@ pub fn number(sql: &[u8], name: &[u8]) -> Option<u64> {
     v
 }
 
+/// The statement text with the parameters of a COM_STMT_EXECUTE put in. `types`: from an earlier execution, because
+/// clients send them only once.
+pub fn fill_in(sql: &[u8], p: &[u8], types: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let n = sql.iter().filter(|c| **c == b'?').count();
+    if n == 0 {
+        return Some(sql.to_vec());
+    }
+    let nulls = p.get(10..10 + n.div_ceil(8))?;
+    let mut b = &p[10 + n.div_ceil(8)..];
+    if *b.first()? == 1 {
+        *types = b.get(1..1 + 2 * n)?.to_vec();
+        b = &b[2 * n..];
+    }
+    b = &b[1..];
+    let mut out = vec![];
+    let mut i = 0;
+    for c in sql {
+        if *c != b'?' {
+            out.push(*c);
+            continue;
+        }
+        if nulls[i / 8] >> (i % 8) & 1 == 1 {
+            out.extend_from_slice(b"NULL");
+        } else {
+            let len = match types.get(2 * i)? {
+                1 => 1,
+                2 | 13 => 2,
+                3 | 9 => 4,
+                8 => 8,
+                _ => 0,
+            };
+            if len == 0 {
+                out.extend_from_slice(get_str(&mut b)?); // text or DECIMAL; only numbers are used here
+            } else {
+                let v = b.get(..len)?.iter().rev().fold(0u64, |v, x| v << 8 | *x as u64);
+                out.extend_from_slice(v.to_string().as_bytes());
+                b = &b[len..];
+            }
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parameters() {
+        let mut types = vec![];
+        let head = [0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0];
+        let p = [&head[..], &[0, 1, 8, 0, 253, 0], &300u64.to_le_bytes(), &[2, b'4', b'2']].concat();
+        assert_eq!(fill_in(b"a=? b=?", &p, &mut types).unwrap(), b"a=300 b=42");
+        let p = [&head[..], &[2, 0], &7u64.to_le_bytes()].concat();
+        assert_eq!(fill_in(b"a=? b=?", &p, &mut types).unwrap(), b"a=7 b=NULL");
+        assert_eq!(fill_in(b"a", &head, &mut types).unwrap(), b"a");
+        assert!(fill_in(b"a=?", &head, &mut types).is_none());
+    }
     #[test]
     fn numbers() {
         let q = b"/* sqlcache: ttl=500ms */ SELECT * FROM obj WHERE id=17 AND cost_ms=5";

@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-/// A target file. In all texts, {listen_port}, {backend_port}, {cache_bytes}, {cache_mb}, {ttl_ms} and {dir} are filled in.
+/// A target file. In all texts, {listen_port}, {backend_port}, {listen2_port} and {listen3_port} (free ports for
+/// administration), {soft_ttl_ms} (80% of the time to live), {cache_bytes}, {cache_mb}, {ttl_ms} and {dir} are filled in.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -22,7 +23,7 @@ pub struct Target {
     pub files: BTreeMap<String, String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Put before each statement.
+    /// Put before each statement. If it contains SELECT, that is not added again: for hints that must come after it.
     #[serde(default)]
     pub prefix: String,
     #[serde(default = "bench")]
@@ -82,10 +83,19 @@ pub struct Running {
     pub ep: Endpoint,
     child: Option<Child>,
     dir: PathBuf,
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 pub fn free_port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    // Not from the range used for outgoing connections (32768 and up): another run could take it before it is used.
+    for _ in 0..1000 {
+        let p = fastrand::u16(10_000..32_000);
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return Ok(p);
+        }
+    }
+    bail!("no free port")
 }
 
 impl Running {
@@ -94,8 +104,12 @@ impl Running {
         let port = if t.command.is_empty() { backend_port } else { free_port()? };
         let dir = std::env::temp_dir().join(format!("cache-bench-{}-{port}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
+        let more = [free_port()?, free_port()?];
         let fill = |s: &str| {
             s.replace("{listen_port}", &port.to_string())
+                .replace("{listen2_port}", &more[0].to_string())
+                .replace("{listen3_port}", &more[1].to_string())
+                .replace("{soft_ttl_ms}", &(ttl_ms * 4 / 5).to_string())
                 .replace("{backend_port}", &backend_port.to_string())
                 .replace("{cache_bytes}", &cache_bytes.to_string())
                 .replace("{cache_mb}", &(cache_bytes >> 20).to_string())
@@ -106,20 +120,12 @@ impl Running {
         for (f, text) in &t.files {
             std::fs::write(dir.join(f), fill(text))?;
         }
-        let child = match t.command.split_first() {
-            None => None,
-            Some((prog, args)) => {
-                let log = std::fs::File::create(dir.join("log"))?;
-                let mut c = Command::new(fill(prog));
-                c.args(args.iter().map(|a| fill(a))).envs(t.env.iter().map(|(k, v)| (k, fill(v))));
-                c.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-                std::os::unix::process::CommandExt::process_group(&mut c, 0);
-                Some(c.spawn().with_context(|| format!("starting {prog}"))?)
-            }
-        };
         let addr = format!("127.0.0.1:{port}");
         let ep = Endpoint { addr, user: t.user.clone(), password: t.password.clone(), prefix: fill(&t.prefix) };
-        let mut r = Running { ep, child, dir };
+        let argv = t.command.iter().map(|a| fill(a)).collect();
+        let env = t.env.iter().map(|(k, v)| (k.clone(), fill(v))).collect();
+        let mut r = Running { ep, child: None, dir, argv, env };
+        r.spawn()?;
         let until = now_us() + 20_000_000;
         loop {
             // Without the prefix, so that nothing is stored.
@@ -135,6 +141,28 @@ impl Running {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+    fn spawn(&mut self) -> Result<()> {
+        if let Some((prog, args)) = self.argv.split_first() {
+            let log = std::fs::File::options().create(true).append(true).open(self.dir.join("log"))?;
+            let mut c = Command::new(prog);
+            c.args(args).envs(self.env.iter().cloned()).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+            std::os::unix::process::CommandExt::process_group(&mut c, 0);
+            self.child = Some(c.spawn().with_context(|| format!("starting {prog}"))?);
+        }
+        Ok(())
+    }
+    fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            // The whole process group, which contains only what we started.
+            unsafe { libc::kill(-(c.id() as i32), libc::SIGKILL) };
+            let _ = c.wait();
+        }
+    }
+    /// Kill it and start it again, with an empty cache. Does not wait until it answers.
+    pub fn restart(&mut self) -> Result<()> {
+        self.kill();
+        self.spawn()
+    }
     pub fn log_tail(&self) -> String {
         let s = std::fs::read(self.dir.join("log")).unwrap_or_default();
         String::from_utf8_lossy(&s[s.len().saturating_sub(2000)..]).into_owned()
@@ -149,25 +177,24 @@ impl Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(c) = &mut self.child {
-            // The whole process group, which contains only what we started.
-            unsafe { libc::kill(-(c.id() as i32), libc::SIGKILL) };
-            let _ = c.wait();
-        }
+        self.kill();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-/// Memory (resident) of all processes of a group, in bytes.
-pub fn group_rss(group: u32) -> u64 {
-    let mut pages = 0;
+/// Resident memory in bytes and CPU time in seconds of all processes of a group.
+pub fn group_usage(group: u32) -> (u64, f64) {
+    let (mut pages, mut ticks) = (0, 0);
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Ok(s) = std::fs::read_to_string(e.path().join("stat")) else { continue };
-        // After the name in parentheses: state, parent, process group, ... ; resident pages are field 24.
+        // After the name in parentheses: state, parent, process group, ... ; see proc_pid_stat(5).
         let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
-        if f.get(2).and_then(|g| g.parse().ok()) == Some(group) {
-            pages += f.get(21).and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+        let n = |i: usize| f.get(i).and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+        if n(2) == group as u64 {
+            pages += n(21);
+            ticks += n(11) + n(12);
         }
     }
-    pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
+    let conf = |n| unsafe { libc::sysconf(n) } as u64;
+    (pages * conf(libc::_SC_PAGESIZE), ticks as f64 / conf(libc::_SC_CLK_TCK) as f64)
 }

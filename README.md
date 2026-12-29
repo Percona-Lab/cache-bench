@@ -7,7 +7,8 @@ Most cache benchmarks measure how fast a hit is. This one is about what happens 
 result expires while a thousand clients want it, one huge result pushes out everything else, the cache restarts under
 full load, or a client gets data that is too old or not its own.
 
-> **Status: first version.** Seven scenarios against a simulated database on one machine. Not yet a comparison of products.
+> **Status: first version.** Scenarios run against a simulated database on one machine. Results for
+> products are not published yet: we first report the problems we find to the projects.
 > Comments are welcome as issues.
 >
 > **AI disclosure.** Research, design and code were done with an AI assistant (Claude) and have only been spot-checked by
@@ -20,6 +21,7 @@ MySQL and MariaDB come first, PostgreSQL later.
 
 - [What can go wrong in a database cache](docs/challenges.md): the research, with sources
 - [Design](docs/design.md): how we plan to test it
+- [What the test suites of other caches check](docs/existing-tests.md)
 
 ## Try it
 
@@ -38,12 +40,24 @@ with all settings and per-second data to `results/`. The exit code is 2 if a che
 | | Scenario |
 |---|---|
 | H1 | One hot result expires again and again |
+| H3 | Many results stored together expire together |
 | H4 | The client that runs the query leaves, or reads slowly, while others wait |
 | H6 | Many clients wait for a result that turns out not to be cacheable |
+| H8 | Clients lose interest: how much is refreshed for nobody? |
+| H9 | The query runs longer than its result may live |
+| H10 | The database answers with errors for a while |
 | M1 | One very large result during a steady load of popular ones |
+| M3 | Many results used only once, during a steady load of popular ones |
+| M9 | Memory really used for many small results, compared with the configured size |
+| F1 | The cache is restarted under load, and the database cannot carry the load alone |
+| F2 | The database becomes slow for a while |
+| P1 | Speed: clients that send the next request as soon as they have the answer |
 | C1 | No result is older than allowed |
 | C5 | Users do not get each other's results |
 | C6 | A result that broke off in the middle is never served as complete |
+
+Target files for real products are in [targets](targets): FunCache, ProxySQL 3.0, MaxScale 24.02 and ReadySet 1.34 (shallow caches). Install the
+product first; only its program is needed. Each file says which settings differ from the defaults. If you know better ones, please tell us.
 
 ## Does the benchmark notice problems?
 
