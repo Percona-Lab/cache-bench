@@ -44,7 +44,8 @@ Products: ProxySQL has a soft TTL, off by default ([docs][px]), and an open requ
   use or size ignores the cost of getting it back. ReadySet weighs the query time.
 - **The limit is not a limit.** ProxySQL documents its size as a soft limit without LRU eviction ([docs][px]). Above 90% its source drops
   entries by age of last use, in the oldest tenth of the *time range*, so a pass may free almost nothing if one entry is much older than the rest. MaxScale's
-  limit is per thread by default. ReadySet's shallow cache had no limit by default ([#1637][rs1637]).
+  limit is per thread by default. ReadySet's shallow cache had no limit by default until August 2026
+  ([#1637][rs1637], fixed).
 - **Full of results that do not expire.** FunCache's shared tier stores nothing new when it is full until something
   expires, so a flood of long-lived results could keep it closed to better ones.
 - **Memory outside the cache.** Results are buffered for clients that read slowly, and once per client if copied. A large

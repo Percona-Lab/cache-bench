@@ -42,10 +42,21 @@ The simulated database adds the number of the execution and its start time. The 
 
 With a real server, data versions are ordinary columns raised by a writer in the driver; executions are counted by the tap.
 
-**Drivers for each product**: start, configure, flush, stop, read counters. First round: no cache, ProxySQL, MaxScale, FunCache, and
-reference implementations inside the driver (Valkey as cache-aside: naive, one client per key, leases, XFetch). The references show
-what each technique achieves, and check the benchmark itself: the naive one must fail the herd test. ReadySet comes next; it
-follows the replication stream, so it needs a real server.
+**Drivers for each product**: start, configure, flush, stop, read counters. First round, all for MySQL: no cache, ProxySQL,
+MaxScale, FunCache, ReadySet, and reference implementations inside the driver (Valkey as cache-aside: naive, one client per key,
+leases, XFetch). The references show what each technique achieves, and check the benchmark itself: the naive one must fail the
+herd test.
+
+ReadySet is tested as two entries, because its modes solve different problems:
+
+| | Shallow | Deep |
+|---|---|---|
+| Keeps | the result, for a time | a result it updates from the replication stream |
+| Comparable to the others | directly, in all scenarios | only in part: nothing expires, so H1 and H3 do not apply |
+| What matters instead | | delay after a write (C1 to C3), memory, time to build a cache, queries it does not support |
+| Database behind it | simulated or real; from its source, this mode seems to need no replication (to be confirmed) | real MySQL only |
+
+For the deep mode the tap must also pass the replication stream through, and can delay it.
 
 ## Measures
 
@@ -151,9 +162,10 @@ a static HTML page. Runs are repeated at least three times, and differences with
 
 1. Tap, simulated database, driver, no cache and naive cache-aside. H1, H4, H6, M1, C1, C6: enough to show that the
    method works.
-2. ProxySQL, MaxScale and FunCache; the rest of H and M; the first report.
-3. Real servers, C and F.
-4. ReadySet, P on dedicated hardware, PostgreSQL.
+2. ProxySQL, MaxScale, FunCache and ReadySet (shallow); the rest of H and M; the first report.
+3. Real servers, ReadySet (deep), C and F.
+4. P on dedicated hardware.
+5. PostgreSQL.
 
 ## Open questions
 

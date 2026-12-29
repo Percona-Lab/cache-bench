@@ -15,6 +15,8 @@ full load, or a client gets data that is too old or not its own.
 > **Interest.** FunCache comes from the same people as this benchmark. It gets the same tests as everything else, its known
 > weak spots are listed too, and every product should run with its best settings. Corrections from the other projects are welcome.
 
+MySQL and MariaDB come first, PostgreSQL later.
+
 - [What can go wrong in a database cache](docs/challenges.md): the research, with sources
 - [Design](docs/design.md): how we plan to test it
 
