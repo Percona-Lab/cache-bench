@@ -59,6 +59,19 @@ with all settings and per-second data to `results/`. The exit code is 2 if a che
 Target files for real products are in [targets](targets): FunCache, ProxySQL 3.0, MaxScale 24.02 and ReadySet 1.34 (shallow caches). Install the
 product first; only its program is needed. Each file says which settings differ from the defaults. If you know better ones, please tell us.
 
+## Many connections
+
+`cache-bench connections` opens connections, up to 100,000 and more, and keeps them open while each asks a query now and then:
+
+```sh
+ulimit -n 250000
+cache-bench connections 127.0.0.1:3307 -n 100000 --from 127.0.0.2,127.0.0.3,127.0.0.4,127.0.0.5 --every 10 --hold 30
+```
+
+It reports how fast they were opened, how many were refused, and the response times. One client address has only about 28,000 ports to one server
+with the usual settings of Linux, so give it several with `--from`. `--every 0` keeps the connections silent; then start a second
+one with few busy connections, to see whether the silent ones slow it down.
+
 ## Does the benchmark notice problems?
 
 The built-in targets are small caches with known behaviour. `naive` has no protection at all, `wait` lets one client run the query for all,

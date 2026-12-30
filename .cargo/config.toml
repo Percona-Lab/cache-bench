@@ -1,0 +1,3 @@
+# The tests measure time and use many clients: one after the other.
+[env]
+RUST_TEST_THREADS = "1"

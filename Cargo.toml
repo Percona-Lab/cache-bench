@@ -10,7 +10,7 @@ repository = "https://github.com/Percona-Lab/cache-bench"
 [dependencies]
 anyhow = "1"
 bytes = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 fastrand = "2"
 libc = "0.2"
 parking_lot = "0.12"

@@ -29,7 +29,7 @@ pub const COM_CLOSE: u8 = 25;
 
 pub struct Conn {
     pub s: TcpStream,
-    buf: BytesMut,
+    pub buf: BytesMut,
 }
 
 pub fn u32_at(b: &[u8]) -> u32 {

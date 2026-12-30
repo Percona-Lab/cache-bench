@@ -1,3 +1,4 @@
+mod conns;
 mod driver;
 mod origin;
 mod refcache;
@@ -62,6 +63,8 @@ enum Cmd {
         listen: String,
         to: String,
     },
+    /// Open many connections and use each of them now and then
+    Connections(conns::Opts),
     /// Reference cache; started by the built-in targets
     #[command(hide = true)]
     Refcache(refcache::Opts),
@@ -109,6 +112,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Connections(o) => conns::run(o).await,
         Cmd::Refcache(o) => refcache::run(o).await,
         Cmd::Run { scenarios, target, set, repeat, out } => run(&scenarios, &target, &set, repeat, &out).await,
     }
