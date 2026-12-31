@@ -48,7 +48,15 @@ with all settings and per-second data to `results/`. The exit code is 2 if a che
 | H10 | The database answers with errors for a while |
 | M1 | One very large result during a steady load of popular ones |
 | M3 | Many results used only once, during a steady load of popular ones |
+| M7 | Many clients read large results slowly: how much is held in memory? |
 | M9 | Memory really used for many small results, compared with the configured size |
+| M10 | A full cache where results of very different size replace each other all the time |
+| M11 | Almost everything expires, a few results stay in use: is the memory given back? |
+| M12 | The size of the results changes: small, large, and small again |
+| M13 | Memory for many connections, and after they are closed |
+| M14 | Statements that differ in more than their values: what does it cost to know them? |
+| M15 | Light load for a while: memory of a small server's cache |
+| M16 | A large cache from empty to full, reads, many results expire at once, and new ones come |
 | F1 | The cache is restarted under load, and the database cannot carry the load alone |
 | F2 | The database becomes slow for a while |
 | P1 | Speed: clients that send the next request as soon as they have the answer |
@@ -58,6 +66,22 @@ with all settings and per-second data to `results/`. The exit code is 2 if a che
 
 Target files for real products are in [targets](targets): FunCache, ProxySQL 3.0, MaxScale 24.02 and ReadySet 1.34 (shallow caches). Install the
 product first; only its program is needed. Each file says which settings differ from the defaults. If you know better ones, please tell us.
+
+## Memory
+
+Every run reports the memory of the cache's processes: at the start (`mem_start_mb`), the highest value, and at the end; the JSON file has one value per
+second (`memory_mb`). Counted is memory of their own, anonymous and shared, not the program files. M7 and M9 to M16 are about memory: do holes between
+results add up, is memory given back, what do connections and unknown statements cost? `data_mb` is the size of the results that
+were still cached, from a sample, and `data_pct_of_mem` what part of the process that is.
+
+M16 is for large caches. Give it a machine with enough memory, about 80 bytes per query for the benchmark's own log on top, and enough time before the expiry:
+
+```sh
+cache-bench run M16 -t targets/funcache.toml -s cache_mb=16000 -s expire_at_s=600
+```
+
+A target whose statements can carry a time to live lets half of the results expire at the same moment. With the others all results expire, at the pace at which they came;
+set `ttl_ms` instead. `hook` names a program that runs when the cache is full, after the expiry, and at the end, with the phase and the process id as arguments.
 
 ## Many connections
 

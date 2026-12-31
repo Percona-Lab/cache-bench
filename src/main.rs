@@ -143,7 +143,7 @@ async fn run(names: &str, targets: &[String], set: &[String], repeat: u32, out: 
                 for n in 1..=repeat {
                     let r = scenarios::run(s, t, v).await?;
                     failed += (r.pass == Some(false)) as u32;
-                    let vary: String = v.iter().map(|(k, v)| format!("-{k}={v}")).collect();
+                    let vary: String = v.iter().map(|(k, v)| format!("-{k}={}", v.replace('/', "_"))).collect();
                     let f = out.join(format!("{}{vary}-{}-{n}.json", s.name, t.name));
                     std::fs::write(&f, serde_json::to_string_pretty(&r)?)?;
                     row.push(r);

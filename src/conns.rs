@@ -124,7 +124,12 @@ pub async fn run(o: Opts) -> Result<()> {
                 t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     t.tick().await;
-                    let q = Query { id: fastrand::u64(1..=o.keys), cost_ms: o.cost_ms, bytes: o.bytes, warn: false };
+                    let q = Query {
+                        id: fastrand::u64(1..=o.keys),
+                        cost_ms: o.cost_ms,
+                        bytes: o.bytes,
+                        ..Default::default()
+                    };
                     let sql = o.sql.clone().unwrap_or_else(|| q.sql(&o.prefix));
                     let at = now_us();
                     ask(&mut c, sql.as_bytes()).await?;

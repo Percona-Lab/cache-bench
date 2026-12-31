@@ -119,7 +119,7 @@ fn results_used_once() {
 #[test]
 fn memory() {
     let r = run("M9", "wait", &["cache_mb=32"]);
-    let x = m(&r[0], "rss_per_cache_mb");
+    let x = m(&r[0], "mem_per_cache_mb");
     assert!((0.8..2.0).contains(&x), "{x}");
     let kept = m(&r[0], "still_cached") / m(&r[0], "results");
     assert!((0.1..0.6).contains(&kept), "{kept}");
@@ -142,4 +142,36 @@ fn speed() {
     assert!(m(&r[0], "cache_cpu_us_per_request") > 1.0);
     let r = run("P1", "naive", &["secs=1", "cached=0"]);
     assert_eq!(m(&r[0], "from_cache_pct"), 0.0);
+}
+
+#[test]
+fn memory_in_hard_cases() {
+    // To store a result the reference cache holds all of it.
+    let r = run("M7", "wait", &["clients=10", "bytes=5000000", "read_rate=5000000", "settle_s=1", "cached=1"]);
+    assert!(m(&r[0], "mem_growth_mb") > 45.0, "{r:?}");
+    let r = run("M10", "wait", &["cache_mb=16", "rounds=4"]);
+    assert!((0.7..3.0).contains(&m(&r[0], "mem_per_cache_mb")), "{r:?}");
+    assert!((4.0..17.0).contains(&m(&r[0], "data_mb")), "{r:?}");
+    let r = run("M11", "wait", &["cache_mb=16", "ttl_ms=3000", "settle_s=2"]);
+    assert!(m(&r[0], "mem_full_mb") > 10.0 && m(&r[0], "expiry_p99_ms") > 0.0, "{r:?}");
+    let r = run("M12", "wait", &["cache_mb=16", "fill=1.5"]);
+    assert!(m(&r[0], "large_data_mb") > 10.0 && m(&r[0], "small_again_data_mb") > 4.0, "{r:?}");
+}
+
+#[test]
+fn memory_for_connections_and_statements() {
+    let r = run("M13", "wait", &["clients=500", "settle_s=1"]);
+    assert!(m(&r[0], "kb_per_used_connection") > 1.0, "{r:?}");
+    let r = run("M14", "wait", &["cache_mb=16", "patterns=5000"]);
+    assert_eq!(m(&r[0], "patterns"), 5000.0);
+    let r = run("M15", "wait", &["secs=4"]);
+    assert!(r[0]["memory_mb"].as_array().unwrap().len() >= 4 && m(&r[0], "mem_at_the_end_mb") > 1.0, "{r:?}");
+}
+
+#[test]
+fn large_cache() {
+    let r = run("M16", "wait", &["cache_mb=32", "secs=2", "expire_at_s=8", "settle_s=2", "hook=true"]);
+    assert!((30.0..95.0).contains(&m(&r[0], "random_reads_found_pct")), "{r:?}");
+    assert!(m(&r[0], "expiry_p99_ms") > 0.0 && m(&r[0], "refill_per_s") > 100.0, "{r:?}");
+    assert_eq!(r[0]["problems"].as_array().unwrap().len(), 0, "{r:?}");
 }

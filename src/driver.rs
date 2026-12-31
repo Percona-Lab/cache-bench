@@ -15,6 +15,16 @@ pub struct Endpoint {
     pub password: String,
     /// Put before each statement; asks for caching.
     pub prefix: String,
+    /// The same with "{ttl_ms}" in it, if each statement can have its own time to live.
+    pub own_ttl: Option<String>,
+}
+impl Endpoint {
+    fn sql(&self, q: &Query) -> String {
+        match &self.own_ttl {
+            Some(p) if q.ttl_ms > 0 => q.sql(&p.replace("{ttl_ms}", &q.ttl_ms.to_string())),
+            _ => q.sql(&self.prefix),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,13 +33,18 @@ pub struct Query {
     pub cost_ms: u64,
     pub bytes: u64,
     pub warn: bool,
+    /// Makes the text differ in more than its values, 0 = no.
+    pub pattern: u64,
+    /// Where the target allows it: a time to live only for this statement, 0 = no.
+    pub ttl_ms: u64,
 }
 impl Query {
     pub fn sql(&self, prefix: &str) -> String {
-        let Query { id, cost_ms, bytes, warn } = self;
+        let Query { id, cost_ms, bytes, warn, .. } = self;
+        let pattern = if self.pattern > 0 { format!(" AND x{}=0", self.pattern) } else { String::new() };
         let select = if prefix.contains("SELECT ") { "" } else { "SELECT " };
         format!(
-            "{prefix}{select}* FROM obj WHERE id={id} AND cost_ms={cost_ms} AND bytes={bytes} AND warn={}",
+            "{prefix}{select}* FROM obj WHERE id={id} AND cost_ms={cost_ms} AND bytes={bytes} AND warn={}{pattern}",
             *warn as u8
         )
     }
@@ -107,6 +122,9 @@ impl Pool {
         }
         Ok(())
     }
+    pub fn give(&self, c: Vec<Conn>) {
+        self.idle.lock().extend(c);
+    }
     pub async fn run(&self, stream: u8, q: Query, due: u64, reader: Reader) -> Answer {
         let mut a = Answer {
             stream,
@@ -147,7 +165,7 @@ impl Pool {
 }
 
 async fn ask(c: &mut Conn, ep: &Endpoint, a: &mut Answer, reader: Reader) -> std::io::Result<()> {
-    c.command(wire::COM_QUERY, a.q.sql(&ep.prefix).as_bytes()).await?;
+    c.command(wire::COM_QUERY, ep.sql(&a.q).as_bytes()).await?;
     let (mut chk, mut eofs, mut bad) = (Check::default(), 0, None);
     let mut read = 0;
     loop {

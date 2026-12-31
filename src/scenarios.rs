@@ -1,5 +1,7 @@
 //! What is tested. Each scenario prepares a load, disturbs it, and turns the answers and the database's log into numbers.
 
+mod memory;
+
 use crate::driver::{Answer, Endpoint, Load, Outcome, Pool, Query, Reader, Zipf, collect, lognormal};
 use crate::now_us;
 use crate::origin::{Exec, Origin};
@@ -139,6 +141,19 @@ pub const ALL: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "M7",
+        title: "Many clients read large results slowly: how much is held in memory?",
+        params: &[
+            ("clients", "50", "clients"),
+            ("bytes", "20000000", "size of a result"),
+            ("read_rate", "5000000", "bytes per second that each client reads"),
+            ("cached", "0", "1: ask for caching"),
+            ("same", "0", "1: all ask for the same result"),
+            ("settle_s", "5", "time after that"),
+            ("ttl_ms", "3600000", "time to live"),
+        ],
+    },
+    Scenario {
         name: "M9",
         title: "Memory really used for many small results, compared with the configured size",
         params: &[
@@ -146,6 +161,92 @@ pub const ALL: &[Scenario] = &[
             ("fill", "2", "data stored, as a multiple of the cache size"),
             ("clients", "32", "connections"),
             ("ttl_ms", "3600000", "time to live"),
+        ],
+    },
+    Scenario {
+        name: "M10",
+        title: "A full cache where results of very different size replace each other all the time",
+        params: &[
+            ("median_bytes", "1000", "size of the results"),
+            ("sigma", "1.5", "spread of the sizes; 1.5: 5% are more than 12 times the median"),
+            ("rounds", "10", "how often new data of the size of the cache comes"),
+            ("clients", "32", "connections"),
+            ("ttl_ms", "3600000", "time to live"),
+        ],
+    },
+    Scenario {
+        name: "M11",
+        title: "Almost everything expires, a few results stay in use: is the memory given back?",
+        params: &[
+            ("median_bytes", "1000", "size of the results"),
+            ("sigma", "1", "spread of the sizes"),
+            ("fill", "1", "data stored, as a multiple of the cache size"),
+            ("rate", "500", "requests per second for the results that stay in use, one in 20"),
+            ("clients", "32", "connections that fill the cache"),
+            ("ttl_ms", "20000", "time to live"),
+            ("settle_s", "20", "time after the last one expired"),
+        ],
+    },
+    Scenario {
+        name: "M12",
+        title: "The size of the results changes: small, large, and small again",
+        params: &[
+            ("small_bytes", "300", "size of a small result"),
+            ("large_bytes", "50000", "size of a large one"),
+            ("fill", "2", "data stored each time, as a multiple of the cache size"),
+            ("clients", "32", "connections"),
+            ("ttl_ms", "3600000", "time to live"),
+        ],
+    },
+    Scenario {
+        name: "M13",
+        title: "Memory for many connections, and after they are closed",
+        params: &[
+            ("clients", "5000", "connections"),
+            ("bytes", "20000", "size of the one result that each asks for"),
+            ("settle_s", "10", "time after they are closed"),
+            ("ttl_ms", "3600000", "time to live"),
+        ],
+    },
+    Scenario {
+        name: "M14",
+        title: "Statements that differ in more than their values: what does it cost to know them?",
+        params: &[
+            ("patterns", "50000", "different statements"),
+            ("bytes", "200", "size of a result"),
+            ("clients", "32", "connections"),
+            ("limit_s", "120", "stop after this time"),
+            ("ttl_ms", "3600000", "time to live"),
+        ],
+    },
+    Scenario {
+        name: "M15",
+        title: "Light load for a while: memory of a small server's cache",
+        params: &[
+            ("rate", "50", "requests per second"),
+            ("keys", "1000", "different queries"),
+            ("median_bytes", "2000", "size of the results"),
+            ("large_rate", "0.5", "queries per second that are not repeated and have a large result"),
+            ("large_bytes", "3000000", "its size"),
+            ("ttl_ms", "5000", "time to live"),
+            ("secs", "60", "length"),
+        ],
+    },
+    Scenario {
+        name: "M16",
+        title: "A large cache from empty to full, reads, many results expire at once, and new ones come",
+        params: &[
+            ("median_bytes", "1000", "size of the results"),
+            ("sigma", "1", "spread of the sizes"),
+            ("fill", "1.3", "data stored, as a multiple of the cache size"),
+            ("clients", "64", "connections"),
+            ("rate", "500", "requests per second for 1000 popular results, all the time"),
+            ("secs", "15", "length of the random reads from the full cache"),
+            ("expire_pct", "50", "part that expires at the same moment, if a statement can have its own time to live"),
+            ("expire_at_s", "60", "when, from the start"),
+            ("ttl_ms", "14400000", "time to live of the others; of all, if a statement cannot have its own"),
+            ("settle_s", "20", "time after they expired"),
+            ("hook", "", "program to run when the cache is full, after the expiry, and at the end"),
         ],
     },
     Scenario {
@@ -227,7 +328,7 @@ pub struct Second {
     pub executions: u64,
     pub p50_ms: f64,
     pub p99_ms: f64,
-    pub rss_mb: f64,
+    pub mem_mb: f64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -243,6 +344,8 @@ pub struct Report {
     /// Why it failed, or why the numbers should not be trusted.
     pub problems: Vec<String>,
     pub seconds: Vec<Second>,
+    /// Memory of the cache in MB, the highest value of each second from its start.
+    pub memory_mb: Vec<f64>,
 }
 
 struct Run {
@@ -250,7 +353,7 @@ struct Run {
     tap: Arc<Tap>,
     target: Running,
     p: Params,
-    rss: Arc<parking_lot::Mutex<Vec<(u64, u64)>>>,
+    mem: Arc<parking_lot::Mutex<Vec<(u64, u64)>>>,
     stop: Arc<AtomicBool>,
     out: Report,
 }
@@ -282,13 +385,13 @@ pub async fn run(s: &Scenario, t: &Target, set: &Params) -> Result<Report> {
     let target = Running::start(t, port, num("cache_mb")? << 20, num("ttl_ms")?).await?;
     origin.log.lock().clear();
     tap.log.lock().clear();
-    let rss: Arc<parking_lot::Mutex<Vec<(u64, u64)>>> = Arc::default();
+    let mem: Arc<parking_lot::Mutex<Vec<(u64, u64)>>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
     if let Some(pid) = target.pid() {
-        let (rss, stop) = (rss.clone(), stop.clone());
+        let (mem, stop) = (mem.clone(), stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Relaxed) {
-                rss.lock().push((now_us(), crate::target::group_usage(pid).0));
+                mem.lock().push((now_us(), crate::target::group_usage(pid).0));
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
@@ -303,8 +406,9 @@ pub async fn run(s: &Scenario, t: &Target, set: &Params) -> Result<Report> {
         metrics: Default::default(),
         problems: vec![],
         seconds: vec![],
+        memory_mb: vec![],
     };
-    let mut r = Run { origin, tap, target, p, rss, stop: stop.clone(), out };
+    let mut r = Run { origin, tap, target, p, mem, stop: stop.clone(), out };
     let x = match s.name {
         "H1" | "H9" => r.h1().await,
         "H3" => r.h3().await,
@@ -313,7 +417,15 @@ pub async fn run(s: &Scenario, t: &Target, set: &Params) -> Result<Report> {
         "M3" => r.m3().await,
         "F1" | "F2" => r.f1_f2(s.name == "F1").await,
         "P1" => r.p1().await,
+        "M7" => r.m7().await,
         "M9" => r.m9().await,
+        "M10" => r.m10().await,
+        "M11" => r.m11().await,
+        "M12" => r.m12().await,
+        "M13" => r.m13().await,
+        "M14" => r.m14().await,
+        "M15" => r.m15().await,
+        "M16" => r.m16().await,
         "H4" => r.h4().await,
         "H6" => r.h6().await,
         "M1" => r.m1().await,
@@ -322,6 +434,21 @@ pub async fn run(s: &Scenario, t: &Target, set: &Params) -> Result<Report> {
         "C6" => r.c6().await,
         _ => unreachable!(),
     };
+    if let Some(pid) = r.target.pid() {
+        let (end, all) = (crate::target::group_usage(pid).0, r.mem.lock().clone());
+        let first = all.first().copied().unwrap_or_default();
+        let peak = all.iter().map(|m| m.1).max().unwrap_or(0).max(end);
+        for (k, v) in [("mem_start_mb", first.1), ("mem_peak_mb", peak), ("mem_end_mb", end)] {
+            r.put(k, v as f64 / MB);
+        }
+        for (t, b) in all {
+            let (sec, mb) = (((t - first.0) / 1_000_000) as usize, (b as f64 / MB * 10.0).round() / 10.0);
+            if r.out.memory_mb.len() <= sec {
+                r.out.memory_mb.resize(sec + 1, 0.0);
+            }
+            r.out.memory_mb[sec] = r.out.memory_mb[sec].max(mb);
+        }
+    }
     stop.store(true, Relaxed);
     x.with_context(|| format!("{} with {}\n{}", s.name, t.name, r.target.log_tail()))?;
     if r.target.died() {
@@ -358,8 +485,8 @@ impl Run {
     fn execs(&self, id: impl Fn(u64) -> bool, from: u64, to: u64) -> Vec<Exec> {
         self.origin.log.lock().iter().filter(|e| id(e.id) && e.arrived >= from && e.arrived < to).copied().collect()
     }
-    fn peak_rss(&self, from: u64, to: u64) -> f64 {
-        self.rss.lock().iter().filter(|x| x.0 >= from && x.0 < to).map(|x| x.1).max().unwrap_or(0) as f64 / MB
+    fn peak_mem(&self, from: u64, to: u64) -> f64 {
+        self.mem.lock().iter().filter(|x| x.0 >= from && x.0 < to).map(|x| x.1).max().unwrap_or(0) as f64 / MB
     }
 
     /// What every scenario checks: no wrong answers, the tap agrees with the database, the driver kept up.
@@ -414,9 +541,9 @@ impl Run {
                 s.0.executions += 1;
             }
         }
-        for (t, b) in self.rss.lock().iter() {
+        for (t, b) in self.mem.lock().iter() {
             if let Some(s) = m.get_mut(&sec(*t)) {
-                s.0.rss_mb = s.0.rss_mb.max((*b as f64 / MB * 10.0).round() / 10.0);
+                s.0.mem_mb = s.0.mem_mb.max((*b as f64 / MB * 10.0).round() / 10.0);
             }
         }
         self.out.seconds = m
@@ -426,7 +553,7 @@ impl Run {
     }
 
     async fn h1(&mut self) -> Result<()> {
-        let q = Query { id: 1, cost_ms: self.n("cost_ms"), bytes: self.n("bytes"), warn: false };
+        let q = Query { id: 1, cost_ms: self.n("cost_ms"), bytes: self.n("bytes"), warn: false, ..Default::default() };
         let pool = self.pool(20_000);
         let expect = (self.f("rate") * q.cost_ms as f64 / 1000.0 * 1.2) as usize;
         pool.warm(expect.clamp(32, 4000)).await?;
@@ -450,7 +577,7 @@ impl Run {
     }
 
     async fn h4(&mut self) -> Result<()> {
-        let q = Query { id: 1, cost_ms: self.n("cost_ms"), bytes: self.n("bytes"), warn: false };
+        let q = Query { id: 1, cost_ms: self.n("cost_ms"), bytes: self.n("bytes"), warn: false, ..Default::default() };
         let n = self.n("clients") as usize;
         let pool = self.pool(n);
         pool.warm(n).await?;
@@ -491,7 +618,7 @@ impl Run {
             x => bail!("why={x}: warning or large"),
         };
         let bytes = if large { self.n("cache_mb") << 20 } else { 2000 };
-        let q = Query { id: 1, cost_ms: self.n("cost_ms"), bytes, warn: !large };
+        let q = Query { id: 1, cost_ms: self.n("cost_ms"), bytes, warn: !large, ..Default::default() };
         let n = self.n("clients") as usize;
         let pool = self.pool(n);
         pool.warm(n).await?;
@@ -504,7 +631,6 @@ impl Run {
         self.latency("", &all.iter().filter(|a| a.ok()).collect::<Vec<_>>());
         let worst = all.iter().map(|a| a.latency()).max().unwrap_or(0) as f64 / 1000.0;
         self.put("slowest_in_query_times", worst / q.cost_ms.max(1) as f64);
-        self.put("rss_peak_mb", self.peak_rss(from, u64::MAX));
         Ok(())
     }
 
@@ -521,7 +647,7 @@ impl Run {
             // Time and size are independent: a small result can be expensive.
             let cost_ms = lognormal(id, 2, mc, 1.0).clamp(1.0, 2000.0) as u64;
             sum += bytes as f64 * 1.03 + 400.0;
-            popular.push(Query { id, cost_ms, bytes, warn: false });
+            popular.push(Query { id, cost_ms, bytes, warn: false, ..Default::default() });
         }
         self.put("popular_results", popular.len() as f64);
         // The most popular last, then ask for all once more: some caches admit only at the second request.
@@ -549,7 +675,7 @@ impl Run {
             id: 1 << 40,
             cost_ms: 100,
             bytes: (cache as f64 * self.f("large_pct") / 100.0) as u64,
-            warn: false,
+            ..Default::default()
         };
         let every = self.n("large_every_s") * 1_000_000;
         let lp = pool.clone();
@@ -575,8 +701,7 @@ impl Run {
         self.latency("before_", &all.iter().filter(|a| a.due < mid).collect::<Vec<_>>());
         self.latency("after_", &all.iter().filter(|a| a.due >= mid).collect::<Vec<_>>());
         self.latency("large_", &large.iter().collect::<Vec<_>>());
-        self.put("rss_before_mb", self.peak_rss(from, mid));
-        self.put("rss_peak_mb", self.peak_rss(mid, u64::MAX));
+        self.put("mem_before_mb", self.peak_mem(from, mid));
         all.extend(large);
         self.basics(&all, false);
         Ok(())
@@ -614,7 +739,7 @@ impl Run {
         let once = Load { stream: 1, rate: self.f("once_rate"), from: mid, to, seed: seed + 1, retries: 0 };
         let once = once.start(&pool, move |_| {
             id += 1;
-            Query { id, cost_ms: 5, bytes, warn: false }
+            Query { id, cost_ms: 5, bytes, warn: false, ..Default::default() }
         });
         let (mut all, once) = tokio::join!(collect(rx), collect(once));
         self.seconds(&all, mid);
@@ -622,7 +747,6 @@ impl Run {
         self.put("once_mb", once.iter().map(|a| a.q.bytes).sum::<u64>() as f64 / MB);
         self.latency("before_", &all.iter().filter(|a| a.due < mid).collect::<Vec<_>>());
         self.latency("after_", &all.iter().filter(|a| a.due >= mid).collect::<Vec<_>>());
-        self.put("rss_peak_mb", self.peak_rss(from, u64::MAX));
         all.extend(once);
         self.basics(&all, false);
         Ok(())
@@ -632,7 +756,7 @@ impl Run {
         let (keys, cost_ms) = (self.n("keys"), self.n("cost_ms"));
         let pool = self.pool(8000);
         pool.warm(500).await?;
-        let q = move |id| Query { id, cost_ms, bytes: 2000, warn: false };
+        let q = move |id| Query { id, cost_ms, bytes: 2000, warn: false, ..Default::default() };
         let mut js = tokio::task::JoinSet::new();
         for i in 1..=keys {
             let pool = pool.clone();
@@ -661,7 +785,13 @@ impl Run {
         let from = now_us() + 50_000;
         let to = from + secs;
         let load = Load { stream: 0, rate: self.f("rate"), from, to, seed: self.n("seed"), retries: 0 };
-        let pick = move |r: &mut fastrand::Rng| Query { id: r.u64(1..=keys), cost_ms, bytes: 2000, warn: false };
+        let pick = move |r: &mut fastrand::Rng| Query {
+            id: r.u64(1..=keys),
+            cost_ms,
+            bytes: 2000,
+            warn: false,
+            ..Default::default()
+        };
         let all = collect(load.start(&pool, pick)).await;
         tokio::time::sleep(Duration::from_micros(2 * secs)).await;
         self.seconds(&all, from);
@@ -685,7 +815,13 @@ impl Run {
         let good = fail + self.n("fail_s") * 1_000_000;
         let to = good + self.n("secs") * 1_000_000;
         let load = Load { stream: 0, rate: self.f("rate"), from, to, seed: self.n("seed"), retries: 0 };
-        let pick = move |r: &mut fastrand::Rng| Query { id: r.u64(1..=keys), cost_ms, bytes: 2000, warn: false };
+        let pick = move |r: &mut fastrand::Rng| Query {
+            id: r.u64(1..=keys),
+            cost_ms,
+            bytes: 2000,
+            warn: false,
+            ..Default::default()
+        };
         let rx = load.start(&pool, pick);
         sleep_until(fail).await;
         self.origin.failing.store(true, Relaxed);
@@ -716,7 +852,7 @@ impl Run {
         let (keys, cost_ms) = (self.n("keys"), self.n("cost_ms"));
         let pool = self.pool(20_000);
         pool.warm(200).await?;
-        let q = move |id| Query { id, cost_ms, bytes: 2000, warn: false };
+        let q = move |id| Query { id, cost_ms, bytes: 2000, warn: false, ..Default::default() };
         fill_cache(&pool, &(1..=keys).map(q).collect::<Vec<_>>(), 1).await;
         let from = now_us() + 50_000;
         let mid = from + 3_000_000;
@@ -777,7 +913,7 @@ impl Run {
         let from = now_us();
         // At least 400 bytes per result are needed for the query text, column descriptions and bookkeeping.
         let n = (self.f("fill") * self.f("cache_mb") * MB / (bytes as f64 + 400.0)) as u64;
-        let q = move |id| Query { id, cost_ms: 0, bytes, warn: false };
+        let q = move |id| Query { id, cost_ms: 0, bytes, warn: false, ..Default::default() };
         fill_cache(&pool, &(1..=n).map(q).collect::<Vec<_>>(), 1).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         // How many of them are still there? Looks at a sample.
@@ -790,18 +926,18 @@ impl Run {
         let all = js.join_all().await;
         self.basics(&all, false);
         let kept = all.iter().filter(|a| cached(a)).count() as f64 / 1000.0 * n as f64;
-        let used = self.peak_rss(from, to) - empty as f64 / MB;
+        let used = self.peak_mem(from, to) - empty as f64 / MB;
         self.put("results", n as f64);
         self.put("still_cached", kept);
-        self.put("rss_growth_mb", used);
-        self.put("rss_per_cache_mb", used / self.f("cache_mb"));
+        self.put("mem_growth_mb", used);
+        self.put("mem_per_cache_mb", used / self.f("cache_mb"));
         self.put("bytes_per_cached_result", used * MB / kept.max(1.0));
         Ok(())
     }
 
     async fn p1(&mut self) -> Result<()> {
         let (keys, bytes, clients) = (self.n("keys"), self.n("bytes"), self.n("clients") as usize);
-        let q = move |id| Query { id, cost_ms: 0, bytes, warn: false };
+        let q = move |id| Query { id, cost_ms: 0, bytes, warn: false, ..Default::default() };
         if self.n("cached") == 0 {
             self.target.ep.prefix = String::new();
         }
@@ -833,7 +969,6 @@ impl Run {
         self.latency("", &all.iter().collect::<Vec<_>>());
         self.put("cache_cpu_us_per_request", (c1.0 - c0.0) * 1e6 / n);
         self.put("driver_cpu_us_per_request", (c1.1 - c0.1) * 1e6 / n);
-        self.put("rss_peak_mb", self.peak_rss(from, u64::MAX));
         Ok(())
     }
 
@@ -845,8 +980,13 @@ impl Run {
         let to = from + self.n("secs") * 1_000_000;
         let load = Load { stream: 0, rate: self.f("rate"), from, to, seed: self.n("seed"), retries: 0 };
         let zipf = Zipf::new(keys as usize, 0.8);
-        let pick =
-            move |r: &mut fastrand::Rng| Query { id: zipf.pick(r) as u64 + 1, cost_ms, bytes: 2000, warn: false };
+        let pick = move |r: &mut fastrand::Rng| Query {
+            id: zipf.pick(r) as u64 + 1,
+            cost_ms,
+            bytes: 2000,
+            warn: false,
+            ..Default::default()
+        };
         let all = collect(load.start(&pool, pick)).await;
         self.seconds(&all, from);
         self.basics(&all, false);
@@ -876,7 +1016,16 @@ impl Run {
             let ep = Endpoint { user: user.into(), ..self.target.ep.clone() };
             let pool = Pool::new(ep, 20, Duration::from_millis(self.n("timeout_ms")));
             pool.warm(1).await?;
-            all.extend(together(&pool, n, |i| Query { id: i as u64 + 1, cost_ms: 5, bytes: 1000, warn: false }).await);
+            all.extend(
+                together(&pool, n, |i| Query {
+                    id: i as u64 + 1,
+                    cost_ms: 5,
+                    bytes: 1000,
+                    warn: false,
+                    ..Default::default()
+                })
+                .await,
+            );
         }
         self.basics(&all, false);
         self.put("from_cache", all.iter().filter(|a| cached(a)).count() as f64);
@@ -898,7 +1047,7 @@ impl Run {
         }
         let pool = self.pool(20);
         pool.warm(20).await?;
-        let q = |i: usize| Query { id: i as u64 + 1, cost_ms: 5, bytes, warn: false };
+        let q = |i: usize| Query { id: i as u64 + 1, cost_ms: 5, bytes, warn: false, ..Default::default() };
         let broken = together(&pool, n, q).await;
         let mut again = vec![];
         for _ in 0..2 {

@@ -121,7 +121,9 @@ impl Running {
             std::fs::write(dir.join(f), fill(text))?;
         }
         let addr = format!("127.0.0.1:{port}");
-        let ep = Endpoint { addr, user: t.user.clone(), password: t.password.clone(), prefix: fill(&t.prefix) };
+        let own_ttl = t.prefix.contains("{ttl_ms}").then(|| t.prefix.clone());
+        let ep =
+            Endpoint { addr, user: t.user.clone(), password: t.password.clone(), prefix: fill(&t.prefix), own_ttl };
         let argv = t.command.iter().map(|a| fill(a)).collect();
         let env = t.env.iter().map(|(k, v)| (k.clone(), fill(v))).collect();
         let mut r = Running { ep, child: None, dir, argv, env };
@@ -182,19 +184,22 @@ impl Drop for Running {
     }
 }
 
-/// Resident memory in bytes and CPU time in seconds of all processes of a group.
+/// Memory in bytes and CPU time in seconds of all processes of a group. Only memory of their own (anonymous and shared),
+/// not the parts of program files that are in memory.
 pub fn group_usage(group: u32) -> (u64, f64) {
-    let (mut pages, mut ticks) = (0, 0);
+    let (mut kb, mut ticks) = (0, 0);
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Ok(s) = std::fs::read_to_string(e.path().join("stat")) else { continue };
         // After the name in parentheses: state, parent, process group, ... ; see proc_pid_stat(5).
         let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
         let n = |i: usize| f.get(i).and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
         if n(2) == group as u64 {
-            pages += n(21);
             ticks += n(11) + n(12);
+            let s = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            let line = |k| s.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().next()?.parse::<u64>().ok());
+            kb += line("RssAnon:").unwrap_or(0) + line("RssShmem:").unwrap_or(0);
         }
     }
-    let conf = |n| unsafe { libc::sysconf(n) } as u64;
-    (pages * conf(libc::_SC_PAGESIZE), ticks as f64 / conf(libc::_SC_CLK_TCK) as f64)
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    (kb << 10, ticks as f64 / hz)
 }

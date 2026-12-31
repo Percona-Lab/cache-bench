@@ -152,9 +152,16 @@ reported with that uncertainty. Checks that need exact times also run on one mac
 | M4 | Data larger than the cache; compared with simulated LRU and the best possible choice | measure |
 | M5 | Cheap and expensive results compete; size and cost independent of each other | measure |
 | M6 | Cache filled with long-lived useless results, then the real load | measure |
-| M7 | Memory in use against the limit, with 100 slow readers of a large result | check |
+| M7 | Memory in use against the limit, with 50 slow readers of large results | measure |
 | M8 | Popular set moves over time | measure |
 | M9 | Many small results: memory really used, compared with the configured size | measure |
+| M10 | Sizes from tens of bytes to a megabyte replace each other in a full cache, 10 times its size: does the process grow from round to round? | measure |
+| M11 | Everything expires but one result in 20, spread over the memory | measure |
+| M12 | Small results, then large ones, then small ones: memory cut for one size is of no use for another | measure |
+| M13 | 5,000 connections: open, each used once, closed | measure |
+| M14 | 50,000 statements with different texts, on a cache that is already full | measure |
+| M15 | Light load with a large result now and then: what a small server pays | measure |
+| M16 | Tens of GB: speed while filling, reads, half of it expires at once, new results | measure |
 
 ### C: correct data
 | | Scenario | Kind |
