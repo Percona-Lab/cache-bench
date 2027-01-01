@@ -2,7 +2,7 @@
 name = "proxysql"
 command = ["proxysql", "--initial", "-f", "-D", "{dir}", "-c", "{dir}/proxysql.cnf"]
 prefix = "/* cache-bench */ "
-notes = "Soft TTL at 80% (off by default); monitoring off, because the database is simulated"
+notes = "Soft TTL at 80% (off by default); monitoring off, because the database is simulated. Known issue up to 3.0.14, 3.1.14 and 4.0.14: memory for bookkeeping is counted 32 times, so a large cache is only partly used; fixed in the source, not in these releases (https://github.com/sysown/proxysql/pull/6945)"
 
 [files]
 "proxysql.cnf" = """
