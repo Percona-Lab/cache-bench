@@ -96,7 +96,8 @@ second (`memory_mb`). Counted is memory of their own, anonymous and shared, not 
 results add up, is memory given back, what do connections and unknown statements cost? `data_mb` is the size of the results that
 were still cached, from a sample, and `data_pct_of_mem` what part of the process that is.
 
-M16 is for large caches. Give it a machine with enough memory, about 80 bytes per query for the benchmark's own log on top, and enough time before the expiry:
+M16 is for large caches. Give it a machine with enough memory, about 80 bytes per query for the benchmark's own log on top, and enough time before the expiry, more than twice what the filling takes. Otherwise the
+statements ask for results that are younger than those stored first, and these count as not found:
 
 ```sh
 cache-bench run M16 -t targets/funcache.toml -s cache_mb=16000 -s expire_at_s=600
