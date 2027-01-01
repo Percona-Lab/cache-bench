@@ -1,0 +1,44 @@
+# Pgpool-II with the query cache in shared memory. https://www.pgpool.net/docs/latest/en/html/runtime-in-memory-query-cache.html
+# It asks the database about functions and tables: see CACHE_BENCH_CATALOG.
+name = "pgpool"
+postgresql = true
+command = ["pgpool", "-n", "-D", "-f", "{dir}/pgpool.conf", "-a", "{dir}/pool_hba.conf", "-F", "{dir}/pcp.conf"]
+prefix = "/*FORCE QUERY CACHE*/ "
+notes = "The time to live is for all results, in whole seconds. Results end by time only, as with the others: memqcache_auto_cache_invalidation is off (default: on). One entry for each KB of cache (default: a million entries): for small results set memqcache_max_num_cache higher. One process per client, started when needed (process_management_mode = dynamic; default: 32, all from the start), at most 1000: for M13 set num_init_children = 6000"
+
+[files]
+"pcp.conf" = ""
+"pool_hba.conf" = "host all all 127.0.0.1/32 trust\n"
+"pgpool.conf" = """
+backend_clustering_mode = 'raw'
+listen_addresses = '127.0.0.1'
+port = {listen_port}
+pcp_listen_addresses = ''
+pcp_port = {listen2_port}
+unix_socket_directories = '{dir}'
+pcp_socket_dir = '{dir}'
+pid_file_name = '{dir}/pgpool.pid'
+work_dir = '{dir}'
+logdir = '{dir}'
+backend_hostname0 = '127.0.0.1'
+backend_port0 = {backend_port}
+backend_weight0 = 1
+backend_flag0 = 'DISALLOW_TO_FAILOVER'
+num_init_children = 1000
+process_management_mode = dynamic
+process_management_strategy = gentle
+min_spare_children = 50
+max_spare_children = 200
+max_pool = 1
+memory_cache_enabled = on
+memqcache_method = 'shmem'
+memqcache_total_size = {cache_mb}MB
+memqcache_max_num_cache = {cache_mb}000
+memqcache_expire = {ttl_s}
+memqcache_auto_cache_invalidation = off
+memqcache_maxcache = 1000000
+memqcache_cache_block_size = 1048576
+memqcache_oiddir = '{dir}'
+sr_check_period = 0
+health_check_period = 0
+"""

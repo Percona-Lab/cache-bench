@@ -2,6 +2,7 @@
 //! benchmark notices what it should. Not meant for any other use.
 
 use crate::now_us;
+use crate::pg;
 use crate::wire::{self, Conn};
 use anyhow::Result;
 use bytes::Bytes;
@@ -50,6 +51,9 @@ pub struct Opts {
     pub herd: Herd,
     #[arg(long, value_enum, default_value = "none")]
     pub defect: Defect,
+    /// PostgreSQL, not MySQL.
+    #[arg(long)]
+    pub postgresql: bool,
 }
 
 type Key = (String, Vec<u8>);
@@ -143,7 +147,7 @@ pub async fn run(o: Opts) -> Result<()> {
         let (s, _) = l.accept().await?;
         id += 1;
         let me = me.clone();
-        tokio::spawn(async move { me.session(Conn::new(s), id).await });
+        tokio::spawn(async move { me.session(Conn::new(s, me.o.postgresql), id).await });
     }
 }
 
@@ -158,8 +162,12 @@ struct Got {
 }
 impl Got {
     /// Failed, but looks like a complete result. Only stored with the defect `truncated`.
-    fn end_early(&mut self, mut seq: u8) {
+    fn end_early(&mut self, mut seq: u8, pg: bool) {
         self.failed = true;
+        if pg {
+            self.frames.extend([pg::build(b'C', b"SELECT 1\0"), pg::build(b'Z', b"I")]);
+            return;
+        }
         let mut b = bytes::BytesMut::new();
         wire::put_packet(&mut b, &mut seq, &wire::eof(0));
         self.frames.push(b.freeze());
@@ -168,10 +176,19 @@ impl Got {
 
 impl Cache {
     async fn session(&self, mut c: Conn, id: u32) -> Result<()> {
-        let user = wire::accept(&mut c, id).await?;
-        let mut back = Conn::connect(&self.o.backend).await?;
-        wire::login(&mut back, &user, "", "bench").await?;
+        let pg = self.o.postgresql;
+        let user = if pg { pg::accept(&mut c, id).await?.0 } else { wire::accept(&mut c, id).await? };
+        let mut back = Conn::connect(&self.o.backend, pg).await?;
+        back.login(&user, "", "bench").await?;
         while let Some(f) = c.frame().await? {
+            if pg {
+                match f[0] {
+                    b'Q' => self.query(&mut c, &mut back, &user, &f).await?,
+                    b'X' => break,
+                    k => anyhow::bail!("only simple queries, not {}", k as char),
+                }
+                continue;
+            }
             match f.get(4) {
                 Some(&wire::COM_QUERY) => self.query(&mut c, &mut back, &user, &f).await?,
                 Some(&wire::COM_QUIT) | None => break,
@@ -252,7 +269,7 @@ async fn fetch(back: &mut Conn, c: &mut Conn, f: &Bytes, keep: u64) -> Result<Go
         let x = match back.need().await {
             Ok(x) => x,
             Err(e) => {
-                g.end_early(seq.wrapping_add(1));
+                g.end_early(seq.wrapping_add(1), back.pg);
                 g.lost = Some(e);
                 return Ok(g);
             }
@@ -260,9 +277,16 @@ async fn fetch(back: &mut Conn, c: &mut Conn, f: &Bytes, keep: u64) -> Result<Go
         seq = x[3];
         let p = &x[4..];
         let mut end = false;
-        if p.first() == Some(&0xff) {
+        if back.pg {
+            match x[0] {
+                b'Z' => end = true,
+                b'E' if !g.failed => g.end_early(0, true),
+                b'N' => g.warnings = true,
+                _ => {}
+            }
+        } else if p.first() == Some(&0xff) {
             end = true;
-            g.end_early(x[3]);
+            g.end_early(x[3], false);
         } else if first && p.first() == Some(&0) {
             end = true;
         } else if wire::is_eof(p) {

@@ -27,7 +27,7 @@ on the same clock. For tests on several servers the same program runs as an agen
 **Tap.** Sits between the cache and the database and sees every query that gets through. It counts and times them, and can
 add delay, limit concurrency, return errors, cut a connection in the middle of a result, or stop answering.
 
-**Simulated database.** Speaks the MySQL protocol and answers from a formula: chosen size, chosen run time, chosen capacity. This
+**Simulated database.** Speaks the protocols of MySQL and PostgreSQL and answers from a formula: chosen size, chosen run time, chosen capacity. This
 makes herds and overload repeatable on a laptop and in CI. Real servers are used for correctness and for
 final performance numbers.
 

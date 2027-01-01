@@ -1,0 +1,6 @@
+# ReadySet with shallow caches (results with a time to live). https://readyset.io/docs
+name = "readyset-shallow"
+postgresql = true
+command = ["readyset", "--cache-mode", "shallow", "--upstream-db-url", "postgresql://bench:bench@127.0.0.1:{backend_port}/bench", "--allowed-users", "bench2:bench", "--address", "127.0.0.1:{listen_port}", "--metrics-address", "127.0.0.1:{listen2_port}", "--storage-dir", "{dir}", "--deployment", "cache-bench", "--memory-limit", "{cache_bytes}", "--default-ttl-ms", "{ttl_ms}", "--disable-telemetry"]
+prefix = "SELECT /*rs+ CREATE SHALLOW CACHE WITH (ALWAYS) */ "
+notes = "Created by hint; the time to live comes from --default-ttl-ms"

@@ -30,6 +30,8 @@ pub const COM_CLOSE: u8 = 25;
 pub struct Conn {
     pub s: TcpStream,
     pub buf: BytesMut,
+    /// Speaks the protocol of PostgreSQL.
+    pub pg: bool,
 }
 
 pub fn u32_at(b: &[u8]) -> u32 {
@@ -48,18 +50,28 @@ pub fn put_packet(out: &mut BytesMut, seq: &mut u8, p: &[u8]) {
 }
 
 impl Conn {
-    pub fn new(s: TcpStream) -> Self {
+    pub fn new(s: TcpStream, pg: bool) -> Self {
         let _ = s.set_nodelay(true);
-        Conn { s, buf: BytesMut::new() }
+        Conn { s, buf: BytesMut::new(), pg }
     }
-    pub async fn connect(addr: &str) -> io::Result<Self> {
-        Ok(Self::new(TcpStream::connect(addr).await?))
+    pub async fn connect(addr: &str, pg: bool) -> io::Result<Self> {
+        Ok(Self::new(TcpStream::connect(addr).await?, pg))
+    }
+    pub async fn login(&mut self, user: &str, pw: &str, db: &str) -> Result<()> {
+        if self.pg { crate::pg::login(self, user, pw, db).await } else { login(self, user, pw, db).await }
+    }
+    /// Length of the packet that starts in the buffer, if its header is there.
+    fn length(&self) -> Option<usize> {
+        let b = &self.buf;
+        match self.pg {
+            true => b.get(1..5).map(|l| 1 + u32::from_be_bytes(l.try_into().unwrap()) as usize),
+            false => (b.len() >= 4).then(|| 4 + len3(b)),
+        }
     }
     /// Next packet including its header. None if the peer closed the connection between packets.
     pub async fn frame(&mut self) -> io::Result<Option<Bytes>> {
         loop {
-            if self.buf.len() >= 4 {
-                let n = 4 + len3(&self.buf);
+            if let Some(n) = self.length() {
                 if self.buf.len() >= n {
                     return Ok(Some(self.buf.split_to(n).freeze()));
                 }
@@ -81,7 +93,7 @@ impl Conn {
     }
     /// Is a complete packet already here?
     pub fn buffered(&self) -> bool {
-        self.buf.len() >= 4 && self.buf.len() >= 4 + len3(&self.buf)
+        self.length().is_some_and(|n| self.buf.len() >= n)
     }
     pub async fn send(&mut self, b: &[u8]) -> io::Result<()> {
         self.s.write_all(b).await

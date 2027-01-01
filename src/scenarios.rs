@@ -375,11 +375,11 @@ pub async fn run(s: &Scenario, t: &Target, set: &Params) -> Result<Report> {
         *x = v.clone();
     }
     let num = |k: &str| -> Result<u64> { p[k].parse().with_context(|| format!("{k}={}", p[k])) };
-    let origin = Origin::new(num("db_workers")? as usize);
+    let origin = Origin::new(num("db_workers")? as usize, t.postgresql);
     let l = TcpListener::bind("127.0.0.1:0").await?;
     let origin_addr = l.local_addr()?.to_string();
     tokio::spawn(origin.clone().serve(l));
-    let tap = Arc::new(Tap::default());
+    let tap = Arc::new(Tap { pg: t.postgresql, ..Default::default() });
     let port = free_port()?;
     tokio::spawn(tap.clone().serve(TcpListener::bind(("127.0.0.1", port)).await?, origin_addr));
     let target = Running::start(t, port, num("cache_mb")? << 20, num("ttl_ms")?).await?;

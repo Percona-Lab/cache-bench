@@ -1,6 +1,7 @@
 //! Forwards connections to the database, counts the statements that get through, and causes trouble on request.
 
 use crate::now_us;
+use crate::pg;
 use crate::wire::{self, len3};
 use anyhow::Result;
 use bytes::{Buf, BytesMut};
@@ -29,6 +30,8 @@ pub struct Tap {
     pub cut_after: AtomicU64,
     /// Added before each statement.
     pub delay_ms: AtomicU64,
+    /// Speaks the protocol of PostgreSQL.
+    pub pg: bool,
 }
 
 impl Tap {
@@ -38,6 +41,12 @@ impl Tap {
             tokio::spawn(async move { me.session(s, to).await });
         }
     }
+    /// A statement for this id passes. Returns its place in the log, and after how many bytes to cut the connection.
+    fn seen(&self, id: u64) -> (Option<usize>, Option<u64>) {
+        let mut l = self.log.lock();
+        l.push(Seen { at: now_us(), last_byte: 0 });
+        (Some(l.len() - 1), self.cut.lock().remove(&id).then(|| self.cut_after.load(Relaxed).max(1)))
+    }
     async fn session(&self, mut c: TcpStream, to: String) -> Result<()> {
         let mut b = TcpStream::connect(to).await?;
         c.set_nodelay(true)?;
@@ -45,7 +54,9 @@ impl Tap {
         let (mut cr, mut cw) = c.split();
         let (mut br, mut bw) = b.split();
         let (mut from_c, mut from_b) = (BytesMut::new(), BytesMut::new());
-        let mut greeted = false;
+        let mut greeted = self.pg; // nothing to change in what the server says first
+        let mut started = !self.pg;
+        let mut own = pg::Statements::default();
         let mut prepared: Vec<(Vec<u8>, Vec<u8>)> = vec![]; // text and parameter types
         let mut current = None; // position in the log
         let mut left = None; // bytes until the cut
@@ -84,7 +95,31 @@ impl Tap {
                             skip -= n;
                             continue;
                         }
-                        if from_c.len() < 5 { break; }
+                        if from_c.len() < 8 - 3 * started as usize { break; }
+                        if self.pg {
+                            let be = |at: usize| u32::from_be_bytes(from_c[at..at + 4].try_into().unwrap()) as usize;
+                            if !started {
+                                started = !pg::asks_for_encryption(&from_c);
+                                skip = be(0);
+                                continue;
+                            }
+                            let (kind, n) = (from_c[0], 1 + be(1));
+                            if b"QPBE".contains(&kind) {
+                                if from_c.len() < n.min(64 << 10) { break; }
+                                let m = &from_c[5..n.min(from_c.len())];
+                                let id = match own.see(kind, m) {
+                                    pg::Seen::Run(q) => pg::number(&q, "id"),
+                                    _ if kind == b'Q' && pg::is_obj(m) => pg::number(m, "id"),
+                                    _ => None,
+                                };
+                                if kind != b'P' && kind != b'B' { current = None; }
+                                if let Some(id) = id { (current, left) = self.seen(id); }
+                                let d = self.delay_ms.load(Relaxed);
+                                if d > 0 && matches!(kind, b'Q' | b'E') { tokio::time::sleep(Duration::from_millis(d)).await; }
+                            }
+                            skip = n;
+                            continue;
+                        }
                         let n = 4 + len3(&from_c);
                         if from_c[3] == 0 && matches!(from_c[4], wire::COM_QUERY | wire::COM_PREPARE | wire::COM_EXECUTE) {
                             if from_c.len() < n.min(64 << 10) { break; }
@@ -99,10 +134,7 @@ impl Tap {
                                 _ => Some(q.to_vec()),
                             };
                             if let Some(id) = sql.and_then(|q| wire::number(&q, b" id=")) {
-                                let mut l = self.log.lock();
-                                current = Some(l.len());
-                                l.push(Seen { at: now_us(), last_byte: 0 });
-                                left = self.cut.lock().remove(&id).then(|| self.cut_after.load(Relaxed).max(1));
+                                (current, left) = self.seen(id);
                             }
                             let d = self.delay_ms.load(Relaxed);
                             if d > 0 { tokio::time::sleep(Duration::from_millis(d)).await; }

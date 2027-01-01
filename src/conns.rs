@@ -2,6 +2,7 @@
 
 use crate::driver::Query;
 use crate::now_us;
+use crate::pg;
 use crate::wire::{self, Conn};
 use anyhow::{Context, Result};
 use bytes::BytesMut;
@@ -51,6 +52,8 @@ pub struct Opts {
     password: String,
     #[arg(long, default_value = "bench")]
     db: String,
+    #[arg(long)]
+    postgresql: bool,
 }
 
 #[derive(Default)]
@@ -73,13 +76,26 @@ async fn open(o: &Opts, i: usize) -> Result<Conn> {
         }
         s.bind(SocketAddr::new(*ip, 0))?;
     }
-    let mut c = Conn::new(s.connect(o.to).await.context("connect")?);
-    wire::login(&mut c, &o.user, &o.password, &o.db).await?;
+    let mut c = Conn::new(s.connect(o.to).await.context("connect")?, o.postgresql);
+    c.login(&o.user, &o.password, &o.db).await?;
     c.buf = BytesMut::new();
     Ok(c)
 }
 
 async fn ask(c: &mut Conn, sql: &[u8]) -> Result<()> {
+    if c.pg {
+        c.send(&pg::build(b'Q', &[sql, b"\0"].concat())).await?;
+        loop {
+            let f = c.need().await?;
+            match f[0] {
+                b'E' => anyhow::bail!("{:?}", pg::error_of(&f[5..])),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        c.buf = BytesMut::new();
+        return Ok(());
+    }
     c.command(wire::COM_QUERY, sql).await?;
     let mut eofs = 0;
     while eofs < 2 {

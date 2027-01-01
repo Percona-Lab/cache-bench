@@ -2,6 +2,7 @@
 
 use crate::now_us;
 use crate::origin::Check;
+use crate::pg;
 use crate::wire::{self, Conn};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -17,6 +18,8 @@ pub struct Endpoint {
     pub prefix: String,
     /// The same with "{ttl_ms}" in it, if each statement can have its own time to live.
     pub own_ttl: Option<String>,
+    /// PostgreSQL, not MySQL.
+    pub pg: bool,
 }
 impl Endpoint {
     fn sql(&self, q: &Query) -> String {
@@ -54,7 +57,7 @@ impl Query {
 pub enum Outcome {
     Ok,
     /// An error message from the server or proxy.
-    Error(u16),
+    Error(String),
     /// The connection broke, or could not be made.
     Closed,
     Timeout,
@@ -109,8 +112,8 @@ impl Pool {
         Arc::new(Pool { ep, idle: Mutex::default(), slots: Semaphore::new(max), timeout })
     }
     pub async fn connect(&self) -> anyhow::Result<Conn> {
-        let mut c = Conn::connect(&self.ep.addr).await?;
-        wire::login(&mut c, &self.ep.user, &self.ep.password, "bench").await?;
+        let mut c = Conn::connect(&self.ep.addr, self.ep.pg).await?;
+        c.login(&self.ep.user, &self.ep.password, "bench").await?;
         Ok(c)
     }
     /// Open connections in advance, so that logins are not part of the measurement.
@@ -165,11 +168,15 @@ impl Pool {
 }
 
 async fn ask(c: &mut Conn, ep: &Endpoint, a: &mut Answer, reader: Reader) -> std::io::Result<()> {
-    c.command(wire::COM_QUERY, ep.sql(&a.q).as_bytes()).await?;
+    let sql = ep.sql(&a.q);
+    match ep.pg {
+        true => c.send(&pg::query(&sql)).await?,
+        false => c.command(wire::COM_QUERY, sql.as_bytes()).await?,
+    }
     let (mut chk, mut eofs, mut bad) = (Check::default(), 0, None);
-    let mut read = 0;
+    let (mut read, mut failed) = (0, None);
     loop {
-        let p = c.packet().await?;
+        let p = c.need().await?;
         read += p.len() as u64;
         if let Reader::Slow(rate) = reader
             && read > rate / 20
@@ -177,9 +184,21 @@ async fn ask(c: &mut Conn, ep: &Endpoint, a: &mut Answer, reader: Reader) -> std
             tokio::time::sleep(Duration::from_micros(read * 1_000_000 / rate)).await;
             read = 0;
         }
+        if ep.pg {
+            match p[0] {
+                b'Z' => break,
+                b'E' => failed = Some(pg::error_of(&p[5..]).0),
+                b'D' if bad.is_none() => {
+                    bad = chk.row(p.get(7..).unwrap_or_default(), a.q.id, &ep.user, true).err();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let p = p.slice(4..);
         if p.first() == Some(&0xff) {
-            a.outcome = Outcome::Error(wire::err_code(&p));
-            return Ok(());
+            failed = Some(wire::err_code(&p).to_string());
+            break;
         }
         if wire::is_eof(&p) {
             eofs += 1;
@@ -187,11 +206,15 @@ async fn ask(c: &mut Conn, ep: &Endpoint, a: &mut Answer, reader: Reader) -> std
                 break;
             }
         } else if eofs == 1 && bad.is_none() {
-            bad = chk.row(&p, a.q.id, &ep.user).err();
+            bad = chk.row(&p, a.q.id, &ep.user, false).err();
         } else if eofs == 0 && p.first() == Some(&0) {
             bad = Some("no result set".to_string());
             break;
         }
+    }
+    if let Some(code) = failed {
+        a.outcome = Outcome::Error(code);
+        return Ok(());
     }
     (a.exec, a.exec_started, a.exec_done) = (chk.exec, chk.started, chk.done);
     a.outcome = match bad.or_else(|| chk.end().err()) {

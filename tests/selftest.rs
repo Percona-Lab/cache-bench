@@ -5,10 +5,13 @@ use std::process::Command;
 
 /// One JSON report per target, in the given order.
 fn run(scenario: &str, targets: &str, set: &[&str]) -> Vec<Value> {
-    let dir =
-        std::env::temp_dir().join(format!("cache-bench-test-{}-{scenario}-{}", std::process::id(), set.join("-")));
+    run_with(&[], scenario, targets, set)
+}
+fn run_with(more: &[&str], scenario: &str, targets: &str, set: &[&str]) -> Vec<Value> {
+    let name = format!("cache-bench-test-{}-{scenario}-{}{}", std::process::id(), set.join("-"), more.concat());
+    let dir = std::env::temp_dir().join(name);
     let mut c = Command::new(env!("CARGO_BIN_EXE_cache-bench"));
-    c.args(["run", scenario, "-t", targets, "-o"]).arg(&dir);
+    c.args(["run", scenario, "-t", targets, "-o"]).arg(&dir).args(more);
     set.iter().for_each(|s| {
         c.args(["-s", s]);
     });
@@ -174,4 +177,27 @@ fn large_cache() {
     assert!((30.0..95.0).contains(&m(&r[0], "random_reads_found_pct")), "{r:?}");
     assert!(m(&r[0], "expiry_p99_ms") > 0.0 && m(&r[0], "refill_per_s") > 100.0, "{r:?}");
     assert_eq!(r[0]["problems"].as_array().unwrap().len(), 0, "{r:?}");
+}
+
+/// The same with the other protocol.
+#[test]
+fn postgresql() {
+    let run = |s: &str, t: &str, set: &[&str]| run_with(&["--postgresql"], s, t, set);
+    let r = run("H1", "direct,naive,wait", &["rate=500", "secs=4", "ttl_ms=500"]);
+    assert_eq!(m(&r[0], "executions"), m(&r[0], "requests"));
+    assert!(m(&r[1], "peak_same_query_at_db") > 20.0);
+    assert!((5.0..=9.0).contains(&m(&r[2], "executions")));
+    only_last_fails(&run("H4", "direct,naive,wait,bad-hang", &["cost_ms=500", "timeout_ms=4000"]));
+    assert!(run("H4", "direct,naive", &["cost_ms=500", "leader=slow"]).iter().all(|r| r["pass"] == true));
+    let r = run("H6", "naive,convoy", &["clients=30"]);
+    assert!(m(&r[0], "slowest_in_query_times") < 1.9 && m(&r[1], "slowest_in_query_times") >= 30.0);
+    only_last_fails(&run("C1", "direct,wait,bad-stale", &["secs=3", "rate=500"]));
+    only_last_fails(&run("C5", "direct,naive,wait,bad-users", &[]));
+    for how in ["how=error", "how=cut"] {
+        only_last_fails(&run("C6", "direct,naive,wait,bad-truncated", &[how]));
+    }
+    let r = run("H10", "direct,wait", &["secs=2", "fail_s=1"]);
+    assert!(r.iter().all(|r| r["pass"] == true && m(r, "failed") > 500.0));
+    let r = run("M9", "wait", &["cache_mb=32"]);
+    assert!((0.8..2.0).contains(&m(&r[0], "mem_per_cache_mb")), "{r:?}");
 }

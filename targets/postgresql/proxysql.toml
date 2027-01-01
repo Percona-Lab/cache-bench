@@ -1,0 +1,42 @@
+# ProxySQL with one query rule. https://proxysql.com/documentation/query-cache/
+name = "proxysql"
+postgresql = true
+command = ["proxysql", "--initial", "-f", "-D", "{dir}", "-c", "{dir}/proxysql.cnf"]
+prefix = "/* cache-bench */ "
+notes = "Soft TTL at 80% (off by default); monitoring off, because the database is simulated. Known issue up to 3.0.14, 3.1.14 and 4.0.14: memory for bookkeeping is counted 32 times, so a large cache is only partly used; fixed in the source, not in these releases (https://github.com/sysown/proxysql/pull/6945)"
+
+[files]
+"proxysql.cnf" = """
+datadir="{dir}"
+admin_variables=
+{
+    admin_credentials="admin:admin"
+    mysql_ifaces="127.0.0.1:{listen2_port}"
+    pgsql_ifaces="{dir}/admin.sock"
+    restapi_enabled=false
+}
+mysql_variables=
+{
+    threads=8
+    interfaces="127.0.0.1:{listen3_port}"
+    monitor_enabled=false
+}
+pgsql_variables=
+{
+    max_connections=20000
+    interfaces="127.0.0.1:{listen_port}"
+    monitor_enabled=false
+    query_cache_size_MB={cache_mb}
+    query_cache_soft_ttl_pct=80
+    query_cache_stores_empty_result=true
+    poll_timeout=2000
+    connect_timeout_server=3000
+    ping_interval_server_msec=0
+}
+pgsql_servers = ( { address="127.0.0.1", port={backend_port}, hostgroup=0, max_connections=10000 } )
+pgsql_users = (
+    { username="bench", password="bench", default_hostgroup=0, max_connections=20000, frontend=1, backend=1 },
+    { username="bench2", password="bench", default_hostgroup=0, max_connections=20000, frontend=1, backend=1 }
+)
+pgsql_query_rules = ( { rule_id=1, active=1, match_pattern="^/\\\\* cache-bench \\\\*/", cache_ttl={ttl_ms}, apply=1 } )
+"""

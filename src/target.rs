@@ -7,14 +7,18 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// A target file. In all texts, {listen_port}, {backend_port}, {listen2_port} and {listen3_port} (free ports for
-/// administration), {soft_ttl_ms} (80% of the time to live), {cache_bytes}, {cache_mb}, {ttl_ms} and {dir} are filled in.
+/// administration), {ttl_s} (rounded up), {soft_ttl_ms} (80% of the time to live), {cache_bytes}, {cache_mb}, {ttl_ms} and {dir} are filled in.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub name: String,
+    /// For PostgreSQL, not MySQL.
+    #[serde(default)]
+    pub postgresql: bool,
     /// Program and arguments. None: no cache, straight to the database.
     #[serde(default)]
     pub command: Vec<String>,
@@ -51,7 +55,7 @@ pub const BUILTIN: &[(&str, &str, &str)] = &[
 ];
 
 impl Target {
-    pub fn load(name: &str) -> Result<Self> {
+    pub fn load(name: &str, pg: bool) -> Result<Self> {
         if let Some((n, opts, notes)) = BUILTIN.iter().find(|b| b.0 == name) {
             let mut command = vec![];
             if !opts.is_empty() {
@@ -60,9 +64,11 @@ impl Target {
                     "refcache --listen 127.0.0.1:{listen_port} --backend 127.0.0.1:{backend_port} --size {cache_bytes}";
                 command =
                     [&exe].into_iter().cloned().chain(args.split(' ').chain(opts.split(' ')).map(Into::into)).collect();
+                command.extend(pg.then(|| "--postgresql".to_string()));
             }
             return Ok(Target {
                 name: n.to_string(),
+                postgresql: pg,
                 command,
                 files: BTreeMap::new(),
                 env: BTreeMap::new(),
@@ -75,7 +81,13 @@ impl Target {
         let names: Vec<_> = BUILTIN.iter().map(|b| b.0).collect();
         let s = std::fs::read_to_string(name)
             .with_context(|| format!("target {name}: neither a file nor one of {}", names.join(", ")))?;
-        toml::from_str(&s).with_context(|| format!("target file {name}"))
+        let t: Target = toml::from_str(&s).with_context(|| format!("target file {name}"))?;
+        anyhow::ensure!(
+            t.postgresql == pg,
+            "{name} is {}for PostgreSQL: see --postgresql",
+            if pg { "not " } else { "" }
+        );
+        Ok(t)
     }
 }
 
@@ -115,6 +127,7 @@ impl Running {
                 .replace("{cache_mb}", &(cache_bytes >> 20).to_string())
                 .replace("{tenth}", &(cache_bytes / 10).to_string())
                 .replace("{ttl_ms}", &ttl_ms.to_string())
+                .replace("{ttl_s}", &ttl_ms.div_ceil(1000).to_string())
                 .replace("{dir}", &dir.to_string_lossy())
         };
         for (f, text) in &t.files {
@@ -122,8 +135,8 @@ impl Running {
         }
         let addr = format!("127.0.0.1:{port}");
         let own_ttl = t.prefix.contains("{ttl_ms}").then(|| t.prefix.clone());
-        let ep =
-            Endpoint { addr, user: t.user.clone(), password: t.password.clone(), prefix: fill(&t.prefix), own_ttl };
+        let (user, password, prefix) = (t.user.clone(), t.password.clone(), fill(&t.prefix));
+        let ep = Endpoint { addr, user, password, prefix, own_ttl, pg: t.postgresql };
         let argv = t.command.iter().map(|a| fill(a)).collect();
         let env = t.env.iter().map(|(k, v)| (k.clone(), fill(v))).collect();
         let mut r = Running { ep, child: None, dir, argv, env };
@@ -185,9 +198,9 @@ impl Drop for Running {
 }
 
 /// Memory in bytes and CPU time in seconds of all processes of a group. Only memory of their own (anonymous and shared),
-/// not the parts of program files that are in memory.
+/// not the parts of program files that are in memory. What several processes share counts once.
 pub fn group_usage(group: u32) -> (u64, f64) {
-    let (mut kb, mut ticks) = (0, 0);
+    let (mut all, mut shared, mut ticks) = (vec![], 0, 0);
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Ok(s) = std::fs::read_to_string(e.path().join("stat")) else { continue };
         // After the name in parentheses: state, parent, process group, ... ; see proc_pid_stat(5).
@@ -196,10 +209,33 @@ pub fn group_usage(group: u32) -> (u64, f64) {
         if n(2) == group as u64 {
             ticks += n(11) + n(12);
             let s = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
-            let line = |k| s.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().next()?.parse::<u64>().ok());
-            kb += line("RssAnon:").unwrap_or(0) + line("RssShmem:").unwrap_or(0);
+            // Each process counts the shared pages that it has used: the one that has used most of them knows the size.
+            shared = shared.max(kb(&s, "RssShmem:"));
+            all.push((e.path(), kb(&s, "RssAnon:")));
         }
     }
+    let own = if all.len() > 1 { own_memory(all) } else { all.iter().map(|a| a.1).sum() };
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-    (kb << 10, ticks as f64 / hz)
+    ((own + shared) << 10, ticks as f64 / hz)
+}
+fn kb(s: &str, name: &str) -> u64 {
+    s.lines().find_map(|l| l.strip_prefix(name)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+/// Anonymous memory in KB. A forked process shares pages with its parent until one of them writes to it, and only
+/// smaps_rollup divides them. That takes long with much shared memory, so each call reads a few processes again.
+fn own_memory(all: Vec<(PathBuf, u64)>) -> u64 {
+    static KNOWN: Mutex<BTreeMap<PathBuf, (u64, u64)>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap();
+    known.retain(|p, _| all.iter().any(|a| a.0 == *p));
+    let start = now_us();
+    let mut oldest: Vec<_> = all.iter().map(|a| (known.get(&a.0).map_or(0, |k| k.0), &a.0)).collect();
+    oldest.sort_unstable();
+    for (at, p) in oldest {
+        if at > 0 && now_us() - start > 20_000 {
+            break;
+        }
+        let s = std::fs::read_to_string(p.join("smaps_rollup")).unwrap_or_default();
+        known.insert(p.clone(), (now_us(), kb(&s, "Pss_Anon:")));
+    }
+    known.values().map(|k| k.1).sum()
 }

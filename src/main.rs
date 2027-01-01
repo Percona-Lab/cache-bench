@@ -1,6 +1,7 @@
 mod conns;
 mod driver;
 mod origin;
+mod pg;
 mod refcache;
 mod scenarios;
 mod tap;
@@ -46,6 +47,9 @@ enum Cmd {
         set: Vec<String>,
         #[arg(short, long, default_value_t = 1)]
         repeat: u32,
+        /// The targets are caches for PostgreSQL
+        #[arg(long)]
+        postgresql: bool,
         /// Directory for the JSON files
         #[arg(short, long, default_value = "results")]
         out: PathBuf,
@@ -56,12 +60,16 @@ enum Cmd {
         listen: String,
         #[arg(long, default_value_t = 0)]
         workers: usize,
+        #[arg(long)]
+        postgresql: bool,
     },
     /// Only the tap in front of a database; prints the number of statements each second
     Tap {
         #[arg(long, default_value = "127.0.0.1:3391")]
         listen: String,
         to: String,
+        #[arg(long)]
+        postgresql: bool,
     },
     /// Open many connections and use each of them now and then
     Connections(conns::Opts),
@@ -92,13 +100,13 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Database { listen, workers } => {
+        Cmd::Database { listen, workers, postgresql } => {
             println!("simulated database on {listen}");
-            origin::Origin::new(workers).serve(TcpListener::bind(&listen).await?).await;
+            origin::Origin::new(workers, postgresql).serve(TcpListener::bind(&listen).await?).await;
             Ok(())
         }
-        Cmd::Tap { listen, to } => {
-            let t = Arc::new(tap::Tap::default());
+        Cmd::Tap { listen, to, postgresql } => {
+            let t = Arc::new(tap::Tap { pg: postgresql, ..Default::default() });
             println!("{listen} -> {to}");
             tokio::spawn(t.clone().serve(TcpListener::bind(&listen).await?, to));
             let mut n = 0;
@@ -114,17 +122,19 @@ async fn main() -> Result<()> {
         }
         Cmd::Connections(o) => conns::run(o).await,
         Cmd::Refcache(o) => refcache::run(o).await,
-        Cmd::Run { scenarios, target, set, repeat, out } => run(&scenarios, &target, &set, repeat, &out).await,
+        Cmd::Run { scenarios, target, set, repeat, postgresql, out } => {
+            let targets = target.iter().map(|t| target::Target::load(t, postgresql)).collect::<Result<Vec<_>>>()?;
+            run(&scenarios, &targets, &set, repeat, &out).await
+        }
     }
 }
 
-async fn run(names: &str, targets: &[String], set: &[String], repeat: u32, out: &PathBuf) -> Result<()> {
+async fn run(names: &str, targets: &[target::Target], set: &[String], repeat: u32, out: &PathBuf) -> Result<()> {
     let list = if names == "all" {
         scenarios::ALL.iter().collect()
     } else {
         names.split(',').map(scenarios::find).collect::<Result<Vec<_>>>()?
     };
-    let targets = targets.iter().map(|t| target::Target::load(t)).collect::<Result<Vec<_>>>()?;
     let mut variants = vec![Params::new()];
     for s in set {
         let (k, v) = s.split_once('=').with_context(|| format!("{s}: expected name=value"))?;
@@ -139,7 +149,7 @@ async fn run(names: &str, targets: &[String], set: &[String], repeat: u32, out: 
         println!("\n{}  {}", s.name, s.title);
         for v in &variants {
             let mut row = vec![];
-            for t in &targets {
+            for t in targets {
                 for n in 1..=repeat {
                     let r = scenarios::run(s, t, v).await?;
                     failed += (r.pass == Some(false)) as u32;

@@ -17,7 +17,7 @@ full load, or a client gets data that is too old or not its own.
 > **Interest.** FunCache comes from the same people as this benchmark. It gets the same tests as everything else, its known
 > weak spots are listed too, and every product should run with its best settings. Corrections from the other projects are welcome.
 
-MySQL and MariaDB come first, PostgreSQL later.
+For MySQL, MariaDB and PostgreSQL.
 
 - [What can go wrong in a database cache](docs/challenges.md): the research, with sources
 - [Design](docs/design.md): how we plan to test it
@@ -67,10 +67,32 @@ with all settings and per-second data to `results/`. The exit code is 2 if a che
 Target files for real products are in [targets](targets): FunCache, ProxySQL 3.0, MaxScale 24.02 and ReadySet 1.34 (shallow caches). Install the
 product first; only its program is needed. Each file says which settings differ from the defaults. If you know better ones, please tell us.
 
+## PostgreSQL
+
+With `--postgresql`, all scenarios run with the protocol of PostgreSQL, and with the targets in [targets/postgresql](targets/postgresql): FunCache, ProxySQL 3.0, Pgpool-II 4.8 and
+ReadySet 1.34 (shallow caches). The built-in targets work as well:
+
+```sh
+cache-bench run H1 --postgresql -t naive,wait,targets/postgresql/funcache.toml
+```
+
+Proxies ask the database about its tables, functions and privileges. The simulated database passes such questions on to a real PostgreSQL server, which needs the roles `bench` and `bench2` with the same password, a
+database `bench`, and an empty table that both may read. Without this server the answers mean nothing, and Pgpool-II may not cache.
+
+```sql
+create table obj (id bigint primary key, seq bigint, total bigint, exec bigint, started_us bigint, done_us bigint, usr text, pad text, crc text, cost_ms bigint, bytes bigint, warn bigint);
+```
+
+```sh
+export CACHE_BENCH_CATALOG=127.0.0.1:5432 CACHE_BENCH_CATALOG_PASSWORD=...
+```
+
+Not included: PgCache, which has no time to live and follows the changes of real tables instead, so the simulated database cannot test it; MaxScale, whose cache is for MySQL and MariaDB only.
+
 ## Memory
 
 Every run reports the memory of the cache's processes: at the start (`mem_start_mb`), the highest value, and at the end; the JSON file has one value per
-second (`memory_mb`). Counted is memory of their own, anonymous and shared, not the program files. M7 and M9 to M16 are about memory: do holes between
+second (`memory_mb`). Counted is memory of their own, anonymous and shared, not the program files. What several processes share counts once. M7 and M9 to M16 are about memory: do holes between
 results add up, is memory given back, what do connections and unknown statements cost? `data_mb` is the size of the results that
 were still cached, from a sample, and `data_pct_of_mem` what part of the process that is.
 
